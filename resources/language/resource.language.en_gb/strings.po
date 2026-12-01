@@ -1,0 +1,33 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: visualization.starlight\n"
+"Language: en_GB\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#30000"
+msgid "Appearance"
+msgstr ""
+
+msgctxt "#30001"
+msgid "Intensity"
+msgstr ""
+
+msgctxt "#30002"
+msgid "Calm"
+msgstr ""
+
+msgctxt "#30003"
+msgid "Lively"
+msgstr ""
+
+msgctxt "#30004"
+msgid "Calm uses smaller solar events. Lively gives bass bursts and sustained arcs more reach. Music controls every event."
+msgstr ""
+
+msgctxt "#30005"
+msgid "Theme accent"
+msgstr ""
+
+msgctxt "#30006"
+msgid "Theme secondary accent"
+msgstr ""
