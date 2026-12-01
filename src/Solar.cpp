@@ -47,11 +47,27 @@ bool Settings::Apply(std::string_view name,std::string_view value)
   (name=="theme_accent"?accent:accent2)={float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255};
   return true;
 }
+std::array<float,3> PlasmaStop(const std::array<float,3>& rgb,float gamma,float gain)
+{
+  const float peak=std::max(0.001f,std::max(rgb[0],std::max(rgb[1],rgb[2])));
+  std::array<float,3> out{};
+  for(size_t n=0;n<3;++n) out[n]=std::pow(std::clamp(rgb[n]/peak,0.0f,1.0f),gamma)*gain;
+  return out;
+}
 std::array<float,3> Settings::Heat(float t) const
 {
+  const auto cold=PlasmaStop(accent2,5.5f,.58f);
+  const auto mid=PlasmaStop(accent2,3.8f,1.0f);
+  const auto bright=PlasmaStop(accent,1.35f,1.0f);
+  const std::array<float,3> hot{.957f,.969f,.984f};
+  const float s1=Smooth(0,.28f,t), s2=Smooth(.28f,.72f,t), s3=Smooth(.73f,1,t);
   std::array<float,3> out{};
-  const float a=Smooth(.25f,.72f,t), hot=Smooth(.73f,1,t), fade=.28f+.72f*Smooth(0,.25f,t);
-  for(size_t n=0;n<3;++n) out[n]=(accent2[n]*fade*(1-a)+accent[n]*a)*(1-hot)+(.96f+.02f*n)*hot;
+  for(size_t n=0;n<3;++n)
+  {
+    float c=cold[n]*(1-s1)+mid[n]*s1;
+    c=c*(1-s2)+bright[n]*s2;
+    out[n]=c*(1-s3)+hot[n]*s3;
+  }
   return out;
 }
 void Solar::Reset(uint32_t seed)

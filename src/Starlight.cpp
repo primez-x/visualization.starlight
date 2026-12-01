@@ -188,9 +188,9 @@ public:
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,m_textures[1]);
     const float scale=std::min(Width(),Height());
     const float sx=scale/Width(),sy=scale/Height(),t=m_solar.Time();
-    const auto hot=settings.Heat(1),cold=settings.Heat(0);
-    const GLfloat palette[]={settings.accent[0],settings.accent[1],settings.accent[2],1,
-      settings.accent2[0],settings.accent2[1],settings.accent2[2],1,
+    const auto bright=settings.Heat(.72f),mid=settings.Heat(.28f),hot=settings.Heat(1),cold=settings.Heat(0);
+    const GLfloat palette[]={bright[0],bright[1],bright[2],1,
+      mid[0],mid[1],mid[2],1,
       hot[0],hot[1],hot[2],1,cold[0],cold[1],cold[2],1};
     auto use=[&](size_t index)
     {
