@@ -34,6 +34,23 @@ void Log(KODI_ADDON_BACKEND_HDL, int, const char* message)
   std::cerr << "Kodi: " << message << '\n';
 }
 
+bool GetSettingInt(const KODI_ADDON_BACKEND_HDL, const char*, int* value)
+{
+  *value = 0;
+  return false;
+}
+
+bool GetSettingString(const KODI_ADDON_BACKEND_HDL, const char*, char** value)
+{
+  *value = nullptr;
+  return false;
+}
+
+void FreeString(const KODI_ADDON_BACKEND_HDL, char* value)
+{
+  std::free(value);
+}
+
 void WaitForFrame()
 {
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -54,8 +71,13 @@ int main(int argc, char** argv)
   if (!create)
     return EXIT_FAILURE;
 
+  AddonToKodiFuncTable_kodi_addon kodiAddon{};
+  kodiAddon.get_setting_int = GetSettingInt;
+  kodiAddon.get_setting_string = GetSettingString;
   AddonToKodiFuncTable_Addon host{};
   host.addon_log_msg = Log;
+  host.free_string = FreeString;
+  host.kodi_addon = &kodiAddon;
   KodiToAddonFuncTable_Addon addon{};
   AddonGlobalInterface global{};
   global.toKodi = &host;
@@ -98,7 +120,7 @@ int main(int argc, char** argv)
     const auto beforeStart = std::chrono::steady_clock::now();
     Check(callbacks.start(instance.hdl, 2, 48000, 32, "valid"), "accept valid Start");
     const bool earlyDirty = callbacks.is_dirty(instance.hdl);
-    if (std::chrono::steady_clock::now() - beforeStart < std::chrono::milliseconds(33))
+    if (std::chrono::steady_clock::now() - beforeStart < std::chrono::milliseconds(16))
       Check(!earlyDirty, "Start preserves the frame interval");
     WaitForFrame();
     Check(callbacks.is_dirty(instance.hdl), "valid Start requests a timed redraw");

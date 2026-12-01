@@ -1,17 +1,20 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="visualization.starlight" name="Starlight" version="1.0.1" provider-name="primez-x">
+<addon id="visualization.starlight" name="Starlight" version="1.1.0" provider-name="primez-x">
   <requires>
     <import addon="kodi.binary.global.main" version="2.0.2"/>
     <import addon="kodi.binary.instance.visualization" version="4.0.0"/>
   </requires>
   <extension point="xbmc.player.musicviz" library_linux="visualization.starlight.so"/>
   <extension point="xbmc.addon.metadata">
-    <summary lang="en_GB">Gold-to-frost radial spectrum for Starlight</summary>
-    <description lang="en_GB">Audio-reactive radial bars and a soft glow surround the Starlight album cover. The skin supplies the cover and the paused dotted ring.</description>
+    <summary lang="en_GB">Music-driven solar corona for Starlight</summary>
+    <description lang="en_GB">Music drives a full solar corona, plasma arcs, bass bursts and embers around the Starlight album cover. Theme colours follow the skin. The skin supplies the cover and the paused dotted ring.</description>
     <platform>linux</platform>
     <license>GPL-2.0-or-later</license>
     <assets><icon>resources/icon.png</icon></assets>
-    <news>1.0.1
+    <news>1.1.0
+Replace radial bars with a music-driven GLES solar corona, plasma arcs, embers, intensity setting, and active Starlight colour theme support while keeping the draw-lifecycle guard before Start and after Stop.
+
+1.0.1
 Prevent redraw requests before a successful Start and after Stop.
 
 1.0.0

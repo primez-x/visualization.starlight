@@ -1,0 +1,10 @@
+#pragma once
+namespace starlight
+{
+inline constexpr char CoronaVertex[]=R"GLSL(@corona_VERT@)GLSL";
+inline constexpr char CoronaFragment[]=R"GLSL(@corona_FRAG@)GLSL";
+inline constexpr char FilamentVertex[]=R"GLSL(@filament_VERT@)GLSL";
+inline constexpr char FilamentFragment[]=R"GLSL(@filament_FRAG@)GLSL";
+inline constexpr char PlasmaVertex[]=R"GLSL(@plasma_VERT@)GLSL";
+inline constexpr char PlasmaFragment[]=R"GLSL(@plasma_FRAG@)GLSL";
+}

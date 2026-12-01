@@ -1,4 +1,4 @@
-"""Build and run the host spectrum checks outside the source tree."""
+"""Build and run the host audio and solar checks outside the source tree."""
 import pathlib
 import subprocess
 import tempfile

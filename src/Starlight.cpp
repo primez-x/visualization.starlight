@@ -1,4 +1,5 @@
-#include "Spectrum.h"
+#include "Solar.h"
+#include "Shaders.h"
 #include <kodi/addon-instance/Visualization.h>
 #include <GLES2/gl2.h>
 #include <algorithm>
@@ -7,41 +8,8 @@
 #include <cmath>
 #include <cstddef>
 #include <mutex>
-
 namespace
 {
-constexpr char VertexShader[] = R"(
-attribute vec2 a_position;
-attribute vec2 a_local;
-attribute float a_length;
-varying vec2 v_local;
-varying float v_length;
-void main()
-{
-  gl_Position = vec4(a_position, 0.0, 1.0);
-  v_local = a_local;
-  v_length = a_length;
-}
-)";
-
-constexpr char FragmentShader[] = R"(
-precision mediump float;
-varying vec2 v_local;
-varying float v_length;
-void main()
-{
-  vec2 p = vec2(v_local.x, v_local.y - clamp(v_local.y, 0.0, v_length));
-  float distance = length(p);
-  float core = 1.0 - smoothstep(1.3, 2.4, distance);
-  float glow = 0.18 * pow(1.0 - smoothstep(1.8, 9.0, distance), 2.0);
-  float alpha = core + glow * (1.0 - core);
-  vec3 gold = vec3(0.961, 0.761, 0.478);
-  vec3 frost = vec3(0.957, 0.969, 0.984);
-  vec3 color = mix(gold, frost, clamp(v_local.y / 105.0, 0.0, 1.0));
-  gl_FragColor = vec4(color * alpha, alpha);
-}
-)";
-
 GLuint Compile(GLenum type, const char* source)
 {
   const GLuint shader = glCreateShader(type);
@@ -58,16 +26,15 @@ GLuint Compile(GLenum type, const char* source)
   return 0;
 }
 
-struct Vertex
-{
-  float x, y, localX, localY, length;
-};
-
 class GLState
 {
 public:
   GLState()
   {
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_activeTexture);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &m_unpack);
+    for(size_t n=0;n<2;++n) { glActiveTexture(GL_TEXTURE0+n); glGetIntegerv(GL_TEXTURE_BINDING_2D,&m_textures[n]); }
+    glActiveTexture(m_activeTexture);
     glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &m_buffer);
     const GLenum names[] = {GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA,
@@ -98,6 +65,9 @@ public:
       glVertexAttribPointer(n, a.size, a.type, a.normalized, a.stride, a.pointer);
       if (a.enabled) glEnableVertexAttribArray(n); else glDisableVertexAttribArray(n);
     }
+    for(size_t n=0;n<2;++n) { glActiveTexture(GL_TEXTURE0+n); glBindTexture(GL_TEXTURE_2D,m_textures[n]); }
+    glActiveTexture(m_activeTexture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT,m_unpack);
     glBindBuffer(GL_ARRAY_BUFFER, m_buffer);
     glUseProgram(m_program);
     glBlendFuncSeparate(m_blend[0], m_blend[1], m_blend[2], m_blend[3]);
@@ -112,189 +82,231 @@ private:
     GLint enabled, buffer, size, type, normalized, stride;
     void* pointer;
   };
-  GLint m_program = 0, m_buffer = 0;
+  GLint m_program = 0, m_buffer = 0, m_activeTexture=GL_TEXTURE0, m_unpack=4;
+  std::array<GLint,2> m_textures{};
   std::array<GLint, 6> m_blend{};
-  std::array<Attribute, 3> m_attributes{};
+  std::array<Attribute, 4> m_attributes{};
   GLboolean m_depth = false, m_cull = false, m_enabled = false;
 };
 
+struct SettingsState
+{
+  std::mutex mutex;
+  starlight::Settings value;
+  void Read()
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    value.Apply("theme_accent",kodi::addon::GetSettingString("theme_accent","F5C27A"));
+    value.Apply("theme_accent2",kodi::addon::GetSettingString("theme_accent2","F5C27A"));
+    value.lively=kodi::addon::GetSettingInt("intensity",0)==1;
+  }
+};
 class Starlight final : public kodi::addon::CInstanceVisualization
 {
 public:
-  explicit Starlight(const kodi::addon::IInstanceInfo& instance)
-    : CInstanceVisualization(instance)
+  Starlight(const kodi::addon::IInstanceInfo& instance,SettingsState& settings)
+    : CInstanceVisualization(instance),m_settings(settings)
   {
-    for (size_t bar = 0; bar < starlight::Spectrum::Bars; ++bar)
-    {
-      const float angle = 6.28318530718f * bar / starlight::Spectrum::Bars - 1.57079632679f;
-      m_cos[bar] = std::cos(angle);
-      m_sin[bar] = std::sin(angle);
-    }
+    m_frame=Clock::now();
+    m_audio=m_frame;
   }
-
   ~Starlight() override
   {
-    if (m_buffer)
-      glDeleteBuffers(1, &m_buffer);
-    if (m_program)
-      glDeleteProgram(m_program);
+    if(!m_attempted) return;
+    if(m_buffers[0] || m_buffers[1] || m_buffers[2]) glDeleteBuffers(3,m_buffers.data());
+    if(m_textures[0] || m_textures[1]) glDeleteTextures(2,m_textures.data());
+    for(const auto& p:m_programs) if(p.id) glDeleteProgram(p.id);
   }
-
-  bool Start(int channels, int sampleRate, int, const std::string&) override
+  bool Start(int channels,int sampleRate,int,const std::string&) override
   {
+    m_settings.Read();
     std::lock_guard<std::mutex> guard(m_mutex);
-    m_display.fill(0);
-    m_frame = Clock::now();
-    m_audio = m_frame;
-    m_started = m_spectrum.Reset(channels, sampleRate);
+    m_reset=true;
+    m_frame=Clock::now();
+    m_audio=m_frame;
+    m_started=m_spectrum.Reset(channels,sampleRate);
     return m_started;
   }
-
   void Stop() override
   {
-    m_started = false;
+    m_started=false;
   }
-
-  void AudioData(const float* data, size_t count) override
+  void AudioData(const float* data,size_t count) override
   {
     std::lock_guard<std::mutex> guard(m_mutex);
-    m_spectrum.Push(data, count);
-    m_audio = Clock::now();
+    m_spectrum.Push(data,count); m_audio=Clock::now();
   }
-
-  bool IsDirty() override
-  {
-    return m_started && Clock::now() - m_frame >= std::chrono::milliseconds(33);
-  }
-
+  bool IsDirty() override { return m_started && Clock::now()-m_frame>=std::chrono::milliseconds(16); }
   void Render() override
   {
-    const GLState state;
-    if (!m_attempted)
+    if(!m_attempted)
     {
-      m_attempted = true;
-      if (!Initialize())
-        return;
+      m_attempted=true;
+      const GLState initState;
+      Initialize();
     }
-    if (!m_program || !m_buffer || Width() <= 0 || Height() <= 0)
-      return;
-
-    const auto now = Clock::now();
-    const float dt = std::clamp(std::chrono::duration<float>(now - m_frame).count(), 0.0f, .1f);
-    m_frame = now;
-    std::array<float, starlight::Spectrum::Bars> target;
+    if(!m_ready || Width()<=0 || Height()<=0) return;
+    const auto now=Clock::now();
+    const float dt=std::clamp(std::chrono::duration<float>(now-m_frame).count(),0.0f,.1f);
+    m_frame=now;
+    std::array<float,starlight::Spectrum::Bars> levels;
+    starlight::AudioFeatures audio;
     {
       std::lock_guard<std::mutex> guard(m_mutex);
-      target = m_spectrum.Levels();
-      if (now - m_audio > std::chrono::milliseconds(200))
-        target.fill(0);
-    }
-    const float attack = 1 - std::exp(-dt / .035f);
-    const float release = 1 - std::exp(-dt / .18f);
-    const float scale = std::min(Width(), Height()) / 720.0f;
-    size_t index = 0;
-    for (size_t bar = 0; bar < target.size(); ++bar)
-    {
-      m_display[bar] += (target[bar] - m_display[bar]) * (target[bar] > m_display[bar] ? attack : release);
-      const float length = 5 + 100 * m_display[bar];
-      const std::array<std::array<float, 2>, 4> corners{{
-        {{-9, -9}}, {{9, -9}}, {{-9, length + 9}}, {{9, length + 9}}
-      }};
-      for (size_t corner : {0, 1, 2, 2, 1, 3})
+      levels=m_spectrum.Levels(); audio=m_spectrum.Features();
+      if(m_reset)
       {
-        const float x = corners[corner][0], y = corners[corner][1];
-        const float px = (180 + y) * m_cos[bar] - x * m_sin[bar];
-        const float py = (180 + y) * m_sin[bar] + x * m_cos[bar];
-        m_vertices[index++] = {2 * px * scale / Width(), -2 * py * scale / Height(), x, y, length};
+        m_solar.Reset(static_cast<uint32_t>(now.time_since_epoch().count())); m_reset=false;
+      }
+      if(now-m_audio>std::chrono::milliseconds(200))
+      {
+        levels.fill(0);
+        const auto bass=audio.bassSerial,transient=audio.transientSerial;
+        audio={}; audio.bassSerial=bass; audio.transientSerial=transient;
       }
     }
-
-    // Kodi supplies the control viewport. Preserve each changed GLES state.
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_BLEND);
-    glBlendEquation(GL_FUNC_ADD);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glUseProgram(m_program);
-    glBindBuffer(GL_ARRAY_BUFFER, m_buffer);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(m_vertices), m_vertices.data());
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
-    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, localX)));
-    glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(offsetof(Vertex, length)));
-    glDrawArrays(GL_TRIANGLES, 0, m_vertices.size());
-    glDisableVertexAttribArray(0);
-    glDisableVertexAttribArray(1);
-    glDisableVertexAttribArray(2);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glUseProgram(0);
+    starlight::Settings settings;
+    { std::lock_guard<std::mutex> guard(m_settings.mutex); settings=m_settings.value; }
+    m_solar.Update(dt,audio,levels,settings);
+    const GLState state;
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,m_textures[0]);
+    std::array<uint8_t,256> spectrum{};
+    for(size_t n=0;n<256;++n)
+    {
+      const float position=(n+.5f)*160/256;
+      const size_t first=static_cast<size_t>(position)%160,next=(first+1)%160;
+      const float f=position-std::floor(position);
+      spectrum[n]=static_cast<uint8_t>(255*(m_solar.Display()[first]*(1-f)+m_solar.Display()[next]*f));
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,1,GL_LUMINANCE,GL_UNSIGNED_BYTE,spectrum.data());
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,m_textures[1]);
+    const float scale=std::min(Width(),Height());
+    const float sx=scale/Width(),sy=scale/Height(),t=m_solar.Time();
+    const auto hot=settings.Heat(1),cold=settings.Heat(0);
+    const GLfloat palette[]={settings.accent[0],settings.accent[1],settings.accent[2],1,
+      settings.accent2[0],settings.accent2[1],settings.accent2[2],1,
+      hot[0],hot[1],hot[2],1,cold[0],cold[1],cold[2],1};
+    auto use=[&](size_t index)
+    {
+      const auto& p=m_programs[index]; glUseProgram(p.id);
+      glUniform2f(p.scale,sx,sy); glUniform4fv(p.palette,4,palette);
+    };
+    use(0);
+    const auto& corona=m_programs[0];
+    const float rotation=t*.017f+.011f*std::sin(t*.37f)+.008f*std::sin(t*.11f);
+    const float flow=t*.084f+.022f*std::sin(t*.51f);
+    glUniform2f(corona.flow,-rotation-std::floor(-rotation),-flow-std::floor(-flow));
+    glUniform1f(corona.bass,audio.bass);
+    glUniform2f(corona.weather,1+.22f*std::sin(t*.28f)+.11f*std::sin(t*.71f),.66f+.34f*audio.loudness);
+    std::array<GLfloat,16> spots{}; size_t spot=0;
+    for(const auto& event:m_solar.Events())
+      if(event.life>0 && (event.kind==starlight::EventKind::Flare || event.kind==starlight::EventKind::Eruption) && spot<4)
+      { spots[spot*4]=event.angle; spots[spot*4+1]=std::exp(-event.age/.21f)*event.strength; ++spot; }
+    glUniform4fv(corona.hotspots,4,spots.data());
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[0]);
+    Attributes({2,0,0,0},2*sizeof(float)); glDrawArrays(GL_TRIANGLES,0,768);
+    if(m_solar.RibbonCount())
+    {
+      use(1); glBindBuffer(GL_ARRAY_BUFFER,m_buffers[1]);
+      glBufferSubData(GL_ARRAY_BUFFER,0,m_solar.RibbonCount()*sizeof(starlight::RibbonVertex),m_solar.Ribbons().data());
+      Attributes({2,2,4,2},sizeof(starlight::RibbonVertex));
+      glDrawArrays(GL_TRIANGLES,0,m_solar.RibbonCount());
+    }
+    if(m_solar.SpriteCount())
+    {
+      use(2); glBindBuffer(GL_ARRAY_BUFFER,m_buffers[2]);
+      glBufferSubData(GL_ARRAY_BUFFER,0,m_solar.SpriteCount()*sizeof(starlight::SpriteVertex),m_solar.Sprites().data());
+      Attributes({2,2,2,0},sizeof(starlight::SpriteVertex));
+      glDrawArrays(GL_TRIANGLES,0,m_solar.SpriteCount());
+    }
   }
-
 private:
-  bool Initialize()
+  static void Attributes(const std::array<GLint,4>& widths,GLsizei stride)
   {
-    const GLuint vertex = Compile(GL_VERTEX_SHADER, VertexShader);
-    const GLuint fragment = Compile(GL_FRAGMENT_SHADER, FragmentShader);
-    if (!vertex || !fragment)
+    size_t offset=0;
+    for(GLuint n=0;n<4;++n)
     {
-      if (vertex) glDeleteShader(vertex);
-      if (fragment) glDeleteShader(fragment);
-      return false;
+      if(widths[n]) { glEnableVertexAttribArray(n); glVertexAttribPointer(n,widths[n],GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(offset*sizeof(float))); offset+=widths[n]; }
+      else glDisableVertexAttribArray(n);
     }
-    m_program = glCreateProgram();
-    glAttachShader(m_program, vertex);
-    glAttachShader(m_program, fragment);
-    glBindAttribLocation(m_program, 0, "a_position");
-    glBindAttribLocation(m_program, 1, "a_local");
-    glBindAttribLocation(m_program, 2, "a_length");
-    glLinkProgram(m_program);
-    glDeleteShader(vertex);
-    glDeleteShader(fragment);
-    GLint ok = GL_FALSE;
-    glGetProgramiv(m_program, GL_LINK_STATUS, &ok);
-    if (ok != GL_TRUE)
-    {
-      std::array<char, 1024> message{};
-      glGetProgramInfoLog(m_program, message.size(), nullptr, message.data());
-      kodi::Log(ADDON_LOG_ERROR, "Starlight shader link failed: %s", message.data());
-      glDeleteProgram(m_program);
-      m_program = 0;
-      return false;
-    }
-    glGenBuffers(1, &m_buffer);
-    glBindBuffer(GL_ARRAY_BUFFER, m_buffer);
-    glBufferData(GL_ARRAY_BUFFER, sizeof(m_vertices), nullptr, GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    kodi::Log(ADDON_LOG_INFO, "Starlight GLES radial spectrum ready: %dx%d, 160 bars", Width(), Height());
-    return m_buffer != 0;
   }
-
-  using Clock = std::chrono::steady_clock;
+  bool Program(size_t index,const char* vertexSource,const char* fragmentSource,const std::array<const char*,4>& attributes)
+  {
+    const GLuint vertex=Compile(GL_VERTEX_SHADER,vertexSource),fragment=Compile(GL_FRAGMENT_SHADER,fragmentSource);
+    if(!vertex || !fragment) { if(vertex) glDeleteShader(vertex); if(fragment) glDeleteShader(fragment); return false; }
+    auto& p=m_programs[index]; p.id=glCreateProgram();
+    glAttachShader(p.id,vertex); glAttachShader(p.id,fragment);
+    for(GLuint n=0;n<4;++n) if(attributes[n]) glBindAttribLocation(p.id,n,attributes[n]);
+    glLinkProgram(p.id); glDeleteShader(vertex); glDeleteShader(fragment);
+    GLint ok=GL_FALSE; glGetProgramiv(p.id,GL_LINK_STATUS,&ok);
+    if(!ok) { kodi::Log(ADDON_LOG_ERROR,"Starlight solar shader link failed"); return false; }
+    glUseProgram(p.id);
+    p.scale=glGetUniformLocation(p.id,"u_scale"); p.palette=glGetUniformLocation(p.id,"u_palette[0]");
+    p.flow=glGetUniformLocation(p.id,"u_flow"); p.bass=glGetUniformLocation(p.id,"u_bass");
+    p.weather=glGetUniformLocation(p.id,"u_weather"); p.hotspots=glGetUniformLocation(p.id,"u_hotspots[0]");
+    glUniform1i(glGetUniformLocation(p.id,"u_spectrum"),0); glUniform1i(glGetUniformLocation(p.id,"u_noise"),1);
+    return true;
+  }
+  void Initialize()
+  {
+    if(!Program(0,starlight::CoronaVertex,starlight::CoronaFragment,{"a_position",nullptr,nullptr,nullptr}) ||
+       !Program(1,starlight::FilamentVertex,starlight::FilamentFragment,{"a_position","a_local","a_state","a_flow"}) ||
+       !Program(2,starlight::PlasmaVertex,starlight::PlasmaFragment,{"a_position","a_local","a_life",nullptr})) return;
+    std::array<float,768*2> ring{}; size_t vertex=0;
+    for(size_t n=0;n<128;++n)
+      for(size_t k:{0,1,2,2,1,3})
+      {
+        const float angle=6.28318530718f*(n+k/2)/128,radius=(k%2?326.f:180.f)/360;
+        ring[vertex++]=std::cos(angle)*radius; ring[vertex++]=std::sin(angle)*radius;
+      }
+    glGenBuffers(3,m_buffers.data());
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[0]); glBufferData(GL_ARRAY_BUFFER,sizeof(ring),ring.data(),GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[1]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Ribbons()),nullptr,GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[2]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Sprites()),nullptr,GL_DYNAMIC_DRAW);
+    std::array<uint8_t,64*64*4> noise{}; starlight::MakeNoise(noise);
+    std::array<uint8_t,256> spectrum{}; glGenTextures(2,m_textures.data());
+    glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    for(size_t n=0;n<2;++n)
+    {
+      glActiveTexture(GL_TEXTURE0+n); glBindTexture(GL_TEXTURE_2D,m_textures[n]);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+      const GLenum format=n?GL_RGBA:GL_LUMINANCE;
+      glTexImage2D(GL_TEXTURE_2D,0,format,n?64:256,n?64:1,0,format,GL_UNSIGNED_BYTE,n?noise.data():spectrum.data());
+    }
+    m_ready=m_buffers[0] && m_buffers[1] && m_buffers[2] && m_textures[0] && m_textures[1];
+  }
+  struct Shader { GLuint id=0; GLint scale=-1,palette=-1,flow=-1,bass=-1,weather=-1,hotspots=-1; };
+  using Clock=std::chrono::steady_clock;
+  SettingsState& m_settings;
   std::mutex m_mutex;
   starlight::Spectrum m_spectrum;
-  std::array<float, starlight::Spectrum::Bars> m_display{}, m_cos{}, m_sin{};
-  std::array<Vertex, starlight::Spectrum::Bars * 6> m_vertices{};
-  Clock::time_point m_frame{}, m_audio{};
-  GLuint m_program = 0, m_buffer = 0;
-  bool m_attempted = false;
-  // Kodi calls Start, Stop, IsDirty, and Render on the GUI thread.
-  bool m_started = false;
+  starlight::Solar m_solar;
+  Clock::time_point m_frame{},m_audio{};
+  std::array<Shader,3> m_programs{};
+  std::array<GLuint,3> m_buffers{};
+  std::array<GLuint,2> m_textures{};
+  bool m_ready=false,m_reset=false,m_attempted=false,m_started=false;
 };
-
 class Addon final : public kodi::addon::CAddonBase
 {
 public:
-  ADDON_STATUS CreateInstance(const kodi::addon::IInstanceInfo& instance,
-                              KODI_ADDON_INSTANCE_HDL& handle) override
+  ADDON_STATUS CreateInstance(const kodi::addon::IInstanceInfo& instance,KODI_ADDON_INSTANCE_HDL& handle) override
   {
-    if (!instance.IsType(ADDON_INSTANCE_VISUALIZATION))
-      return ADDON_STATUS_NOT_IMPLEMENTED;
-    handle = new Starlight(instance);
-    return ADDON_STATUS_OK;
+    if(!instance.IsType(ADDON_INSTANCE_VISUALIZATION)) return ADDON_STATUS_NOT_IMPLEMENTED;
+    handle=new Starlight(instance,m_settings); return ADDON_STATUS_OK;
   }
+  ADDON_STATUS SetSetting(const std::string& name,const kodi::addon::CSettingValue& value) override
+  {
+    std::lock_guard<std::mutex> guard(m_settings.mutex);
+    if(name!="theme_accent" && name!="theme_accent2" && name!="intensity") return ADDON_STATUS_UNKNOWN;
+    return m_settings.value.Apply(name,value.GetString())?ADDON_STATUS_OK:ADDON_STATUS_UNKNOWN;
+  }
+private:
+  SettingsState m_settings;
 };
 }
-
 ADDONCREATOR(Addon)
