@@ -95,10 +95,13 @@ struct SettingsState
   starlight::Settings value;
   void Read()
   {
+    const auto accent = kodi::addon::GetSettingString("theme_accent","F5C27A");
+    const auto accent2 = kodi::addon::GetSettingString("theme_accent2","F5C27A");
+    const bool lively = kodi::addon::GetSettingInt("intensity",0)==1;
     std::lock_guard<std::mutex> guard(mutex);
-    value.Apply("theme_accent",kodi::addon::GetSettingString("theme_accent","F5C27A"));
-    value.Apply("theme_accent2",kodi::addon::GetSettingString("theme_accent2","F5C27A"));
-    value.lively=kodi::addon::GetSettingInt("intensity",0)==1;
+    value.Apply("theme_accent",accent);
+    value.Apply("theme_accent2",accent2);
+    value.lively=lively;
   }
 };
 class Starlight final : public kodi::addon::CInstanceVisualization
