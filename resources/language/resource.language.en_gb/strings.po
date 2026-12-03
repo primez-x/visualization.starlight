@@ -31,3 +31,39 @@ msgstr ""
 msgctxt "#30006"
 msgid "Theme secondary accent"
 msgstr ""
+
+msgctxt "#30007"
+msgid "Colour mode"
+msgstr ""
+
+msgctxt "#30008"
+msgid "Skin palette"
+msgstr ""
+
+msgctxt "#30009"
+msgid "Silver monochrome"
+msgstr ""
+
+msgctxt "#30010"
+msgid "Single accent"
+msgstr ""
+
+msgctxt "#30011"
+msgid "Skin palette follows all four active Starlight theme stops. Silver monochrome renders a white and silver hue pattern. Single accent uses the active accent colour."
+msgstr ""
+
+msgctxt "#30012"
+msgid "Palette stop 1"
+msgstr ""
+
+msgctxt "#30013"
+msgid "Palette stop 2"
+msgstr ""
+
+msgctxt "#30014"
+msgid "Palette stop 3"
+msgstr ""
+
+msgctxt "#30015"
+msgid "Palette stop 4"
+msgstr ""
