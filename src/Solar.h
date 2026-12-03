@@ -6,11 +6,17 @@
 namespace starlight
 {
 void MakeNoise(std::array<uint8_t,64*64*4>& pixels);
+enum class ColorMode { Palette = 0, Monochrome = 1, SingleAccent = 2 };
 struct Settings
 {
   std::array<float,3> accent{245.f/255,194.f/255,122.f/255}, accent2=accent;
+  std::array<float,3> stop1{8.f/255,12.f/255,20.f/255}, stop2{17.f/255,25.f/255,35.f/255};
+  std::array<float,3> stop3{245.f/255,194.f/255,122.f/255}, stop4{245.f/255,194.f/255,122.f/255};
+  bool hasStops=false;
+  ColorMode colorMode=ColorMode::Palette;
   bool lively=false;
   bool Apply(std::string_view name, std::string_view value);
+  bool ApplyPaletteLine(std::string_view line);
   std::array<float,3> Heat(float temperature) const;
 };
 enum class EventKind { Prominence, Loop, Surge, Eruption, Flare };

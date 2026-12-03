@@ -20,6 +20,17 @@ int main()
   Check(settings.lively && !settings.Apply("intensity","2"), "bound intensity");
   auto core=settings.Heat(1), tip=settings.Heat(.25f);
   Check(core[0]>.94f && core[1]>.94f && tip[2]>tip[0], "derive hot core and secondary tips");
+  Check(settings.ApplyPaletteLine("0A0A12 7C3AED EC4899 22D3EE 0"), "apply 4-stop palette line");
+  Check(settings.hasStops && settings.colorMode==ColorMode::Palette, "4-stop palette active");
+  auto neonMid=settings.Heat(.28f), neonBright=settings.Heat(.72f), neonHot=settings.Heat(1.0f);
+  Check(neonMid[2]>neonMid[1] && neonBright[0]>neonBright[1] && neonHot[2]>neonHot[0], "4-stop neon hue progression");
+  Check(settings.Apply("color_mode","1") && settings.colorMode==ColorMode::Monochrome, "monochrome mode");
+  auto mono=settings.Heat(.5f);
+  Check(std::abs(mono[0]-mono[1])<.08f && std::abs(mono[1]-mono[2])<.12f, "monochrome stays neutral silver");
+  Check(settings.Apply("color_mode","2") && settings.colorMode==ColorMode::SingleAccent, "single accent mode");
+  Check(!settings.Apply("color_mode","3"), "reject invalid color_mode");
+  Check(!settings.ApplyPaletteLine("0A0A12 7C3AED BADHEX 22D3EE 0") && settings.colorMode==ColorMode::SingleAccent, "reject malformed palette line atomically");
+  settings.Apply("color_mode","0");
   Spectrum audio;
   audio.Reset(2,48000);
   std::vector<float> pcm(2048);

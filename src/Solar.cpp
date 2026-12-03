@@ -25,14 +25,10 @@ void MakeNoise(std::array<uint8_t,64*64*4>& pixels)
     }
   }
 }
-bool Settings::Apply(std::string_view name,std::string_view value)
+namespace
 {
-  if(name=="intensity")
-  {
-    if(value!="0" && value!="1") return false;
-    lively=value=="1"; return true;
-  }
-  if(name!="theme_accent" && name!="theme_accent2") return false;
+bool ParseHex6(std::string_view value,std::array<float,3>& out)
+{
   if(value.size()!=6) return false;
   unsigned rgb=0;
   for(char c:value)
@@ -44,22 +40,108 @@ bool Settings::Apply(std::string_view name,std::string_view value)
     else return false;
     rgb=rgb*16+digit;
   }
-  (name=="theme_accent"?accent:accent2)={float((rgb>>16)&255)/255,float((rgb>>8)&255)/255,float(rgb&255)/255};
+  out={float((rgb>>16)&255)/255.f,float((rgb>>8)&255)/255.f,float(rgb&255)/255.f};
   return true;
 }
-std::array<float,3> PlasmaStop(const std::array<float,3>& rgb,float gamma,float gain)
+std::array<float,3> Mix(const std::array<float,3>& a,const std::array<float,3>& b,float t)
 {
-  const float peak=std::max(0.001f,std::max(rgb[0],std::max(rgb[1],rgb[2])));
-  std::array<float,3> out{};
-  for(size_t n=0;n<3;++n) out[n]=std::pow(std::clamp(rgb[n]/peak,0.0f,1.0f),gamma)*gain;
-  return out;
+  return {a[0]*(1-t)+b[0]*t,a[1]*(1-t)+b[1]*t,a[2]*(1-t)+b[2]*t};
+}
+std::array<float,3> LiftCoronaStop(const std::array<float,3>& base,const std::array<float,3>& fallback,float minPeak,float maxPeak)
+{
+  float peak=std::max(base[0],std::max(base[1],base[2]));
+  std::array<float,3> color=peak<0.14f?Mix(base,fallback,0.48f):base;
+  peak=std::max(0.001f,std::max(color[0],std::max(color[1],color[2])));
+  const float target=std::clamp(peak,minPeak,maxPeak);
+  const float scale=target/peak;
+  return {std::clamp(color[0]*scale,0.f,1.f),std::clamp(color[1]*scale,0.f,1.f),std::clamp(color[2]*scale,0.f,1.f)};
+}
+}
+bool Settings::Apply(std::string_view name,std::string_view value)
+{
+  if(name=="intensity")
+  {
+    if(value!="0" && value!="1") return false;
+    lively=value=="1"; return true;
+  }
+  if(name=="color_mode")
+  {
+    if(value=="0") { colorMode=ColorMode::Palette; return true; }
+    if(value=="1") { colorMode=ColorMode::Monochrome; return true; }
+    if(value=="2") { colorMode=ColorMode::SingleAccent; return true; }
+    return false;
+  }
+  std::array<float,3> parsed{};
+  if(!ParseHex6(value,parsed)) return false;
+  if(name=="theme_accent") { accent=parsed; if(!hasStops) stop3=parsed; return true; }
+  if(name=="theme_accent2") { accent2=parsed; if(!hasStops) { stop2=parsed; stop4=parsed; } return true; }
+  if(name=="theme_stop1") { stop1=parsed; hasStops=true; return true; }
+  if(name=="theme_stop2") { stop2=parsed; hasStops=true; return true; }
+  if(name=="theme_stop3") { stop3=parsed; accent=parsed; hasStops=true; return true; }
+  if(name=="theme_stop4") { stop4=parsed; accent2=parsed; hasStops=true; return true; }
+  return false;
+}
+bool Settings::ApplyPaletteLine(std::string_view line)
+{
+  std::array<std::string_view,5> tokens{};
+  size_t count=0, pos=0;
+  while(pos<line.size() && count<5)
+  {
+    while(pos<line.size() && (line[pos]==' ' || line[pos]=='\t' || line[pos]=='\r' || line[pos]=='\n')) ++pos;
+    if(pos>=line.size()) break;
+    const size_t start=pos;
+    while(pos<line.size() && line[pos]!=' ' && line[pos]!='\t' && line[pos]!='\r' && line[pos]!='\n') ++pos;
+    tokens[count++]=line.substr(start,pos-start);
+  }
+  if(count<4) return false;
+  std::array<float,3> s1{}, s2{}, s3{}, s4{};
+  if(!ParseHex6(tokens[0],s1) || !ParseHex6(tokens[1],s2) || !ParseHex6(tokens[2],s3) || !ParseHex6(tokens[3],s4))
+    return false;
+  ColorMode mode=colorMode;
+  if(count>=5)
+  {
+    if(tokens[4]=="0") mode=ColorMode::Palette;
+    else if(tokens[4]=="1") mode=ColorMode::Monochrome;
+    else if(tokens[4]=="2") mode=ColorMode::SingleAccent;
+    else return false;
+  }
+  stop1=s1; stop2=s2; stop3=s3; stop4=s4;
+  accent=s3; accent2=s4; hasStops=true; colorMode=mode;
+  return true;
 }
 std::array<float,3> Settings::Heat(float t) const
 {
-  const auto cold=PlasmaStop(accent2,5.5f,.58f);
-  const auto mid=PlasmaStop(accent2,3.8f,1.0f);
-  const auto bright=PlasmaStop(accent,1.35f,1.0f);
-  const std::array<float,3> hot{.957f,.969f,.984f};
+  constexpr std::array<float,3> frost{.957f,.969f,.984f};
+  std::array<float,3> cold{}, mid{}, bright{}, hot{};
+  if(colorMode==ColorMode::Monochrome)
+  {
+    cold={.18f,.20f,.24f};
+    mid={.46f,.50f,.57f};
+    bright={.80f,.84f,.90f};
+    hot=frost;
+  }
+  else if(colorMode==ColorMode::SingleAccent)
+  {
+    const auto base=LiftCoronaStop(stop3,frost,.55f,1.0f);
+    cold={base[0]*.28f,base[1]*.28f,base[2]*.28f};
+    mid={base[0]*.68f,base[1]*.68f,base[2]*.68f};
+    bright=base;
+    hot=Mix(base,frost,.72f);
+  }
+  else if(hasStops)
+  {
+    cold=LiftCoronaStop(stop1,stop2,.24f,.58f);
+    mid=LiftCoronaStop(stop2,stop3,.42f,.92f);
+    bright=LiftCoronaStop(stop3,stop4,.58f,1.0f);
+    hot=Mix(LiftCoronaStop(stop4,frost,.75f,1.0f),frost,.32f);
+  }
+  else
+  {
+    cold=LiftCoronaStop(accent2,accent,.26f,.56f);
+    mid=LiftCoronaStop(accent2,accent,.48f,.88f);
+    bright=LiftCoronaStop(accent,frost,.62f,1.0f);
+    hot=frost;
+  }
   const float s1=Smooth(0,.28f,t), s2=Smooth(.28f,.72f,t), s3=Smooth(.73f,1,t);
   std::array<float,3> out{};
   for(size_t n=0;n<3;++n)
