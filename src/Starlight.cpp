@@ -7,7 +7,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <mutex>
+#include <string>
+#include <sys/stat.h>
 namespace
 {
 GLuint Compile(GLenum type, const char* source)
@@ -93,15 +96,58 @@ struct SettingsState
 {
   std::mutex mutex;
   starlight::Settings value;
+  std::string palettePath;
+  time_t paletteSec = 0;
+  long paletteNsec = 0;
+  std::chrono::steady_clock::time_point lastPoll{};
+  void ReadPaletteFile(bool force)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - lastPoll < std::chrono::milliseconds(500))
+      return;
+    lastPoll = now;
+    if (palettePath.empty())
+      palettePath = kodi::addon::GetUserPath("palette.txt");
+    if (palettePath.empty())
+      return;
+    struct stat st{};
+    if (stat(palettePath.c_str(), &st) != 0)
+      return;
+    if (!force && st.st_mtim.tv_sec == paletteSec && st.st_mtim.tv_nsec == paletteNsec)
+      return;
+    std::ifstream input(palettePath);
+    std::string line;
+    if (!std::getline(input, line))
+      return;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (value.ApplyPaletteLine(line))
+    {
+      paletteSec = st.st_mtim.tv_sec;
+      paletteNsec = st.st_mtim.tv_nsec;
+    }
+  }
   void Read()
   {
     const auto accent = kodi::addon::GetSettingString("theme_accent","F5C27A");
     const auto accent2 = kodi::addon::GetSettingString("theme_accent2","F5C27A");
+    const auto stop1 = kodi::addon::GetSettingString("theme_stop1","");
+    const auto stop2 = kodi::addon::GetSettingString("theme_stop2","");
+    const auto stop3 = kodi::addon::GetSettingString("theme_stop3","");
+    const auto stop4 = kodi::addon::GetSettingString("theme_stop4","");
+    const int colorMode = kodi::addon::GetSettingInt("color_mode",0);
     const bool lively = kodi::addon::GetSettingInt("intensity",0)==1;
-    std::lock_guard<std::mutex> guard(mutex);
-    value.Apply("theme_accent",accent);
-    value.Apply("theme_accent2",accent2);
-    value.lively=lively;
+    {
+      std::lock_guard<std::mutex> guard(mutex);
+      value.Apply("theme_accent",accent);
+      value.Apply("theme_accent2",accent2);
+      if(!stop1.empty()) value.Apply("theme_stop1",stop1);
+      if(!stop2.empty()) value.Apply("theme_stop2",stop2);
+      if(!stop3.empty()) value.Apply("theme_stop3",stop3);
+      if(!stop4.empty()) value.Apply("theme_stop4",stop4);
+      value.Apply("color_mode",std::to_string(colorMode));
+      value.lively=lively;
+    }
+    ReadPaletteFile(true);
   }
 };
 class Starlight final : public kodi::addon::CInstanceVisualization
@@ -168,6 +214,7 @@ public:
         audio={}; audio.bassSerial=bass; audio.transientSerial=transient;
       }
     }
+    m_settings.ReadPaletteFile(false);
     starlight::Settings settings;
     { std::lock_guard<std::mutex> guard(m_settings.mutex); settings=m_settings.value; }
     m_solar.Update(dt,audio,levels,settings);
@@ -305,7 +352,11 @@ public:
   ADDON_STATUS SetSetting(const std::string& name,const kodi::addon::CSettingValue& value) override
   {
     std::lock_guard<std::mutex> guard(m_settings.mutex);
-    if(name!="theme_accent" && name!="theme_accent2" && name!="intensity") return ADDON_STATUS_UNKNOWN;
+    if(name=="intensity" || name=="color_mode")
+      return m_settings.value.Apply(name,std::to_string(value.GetInt()))?ADDON_STATUS_OK:ADDON_STATUS_UNKNOWN;
+    if(name!="theme_accent" && name!="theme_accent2" &&
+       name!="theme_stop1" && name!="theme_stop2" && name!="theme_stop3" && name!="theme_stop4")
+      return ADDON_STATUS_UNKNOWN;
     return m_settings.value.Apply(name,value.GetString())?ADDON_STATUS_OK:ADDON_STATUS_UNKNOWN;
   }
 private:
