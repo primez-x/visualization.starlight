@@ -38,12 +38,12 @@
 - Leave the centre transparent. Never clear the framebuffer.
 - The skin owns the cover, halo, paused ring, and `Player.Visualiser.Disabled` setting.
 - Kodi supplies interleaved float PCM and the control viewport.
-- Analyse 1024 frames per window. Combine channel power after each FFT to avoid stereo phase cancellation.
-- Precompute FFT roots, window coefficients, frequency bands, noise texture, and annulus vertices.
+- Analyse 1024 frames per window. One complex FFT carries a channel pair; combine channel power after the split to avoid stereo phase cancellation.
+- Precompute FFT twiddles, window coefficients, frequency bands, noise and turbulence textures, annulus vertices, and index buffers.
 - Allocate GLES programs, buffers and textures during instance creation. Keep allocations outside audio and frame callbacks.
-- Bound the event pool at 24 slots, ribbons at 48,000 vertices, and sprites at 6,912 vertices.
-- Reserve about 2 MiB for CPU mesh state and 2 MiB for GPU buffers. Upload only used vertices.
-- CPU display envelopes interpolate every frame. Request about 60 refreshes per second.
+- Bound the event pool at 24 slots, ribbons at 288 blocks (9,792 vertices), and sprites at 1,152 quads (4,608 vertices).
+- Reserve about 0.35 MiB for CPU mesh state and 1.3 MiB for GPU buffers and textures. Upload only used vertices into a three-slot buffer ring.
+- CPU display envelopes interpolate every frame. Request a redraw on every display frame while started.
 - Keep shader coordinates and motion phases bounded for GLES mediump.
 - Keep extra Kodi CPU below 15 percentage points over the same music screen with the visualiser disabled.
 - Desktop timings do not establish CoreELEC CPU cost. Measure CPU and frame pacing during the separate box round.
@@ -52,7 +52,7 @@
 
 - Read `theme_accent` and `theme_accent2` as six hexadecimal `RRGGBB` digits through the dev-kit settings API at start.
 - Default both colours to Event Horizon gold (`F5C27A`). Reject malformed values and preserve the last valid colour.
-- Apply `SetSetting` callbacks through the same parser. Copy the settings under a mutex before each frame.
+- Apply `SetSetting` callbacks through the same parser. Copy the settings under a mutex after each change.
 - Use a white-hot core, primary accent body, secondary accent tips, and secondary accent ember fade.
 - `script.starlight` writes both theme settings when the skin theme changes.
 - Binding contract: `/home/user/task-scratch/starlight-design/contracts/theme-starlight.md`.
@@ -91,7 +91,7 @@ ctest --test-dir /tmp/starlight-visualization/host --output-on-failure
 Use the existing CoreELEC toolchain. Do not rebuild Kodi or the firmware.
 Keep all build output outside `/home/user/p3i`.
 The toolchain uses a 32-bit hard-float ABI despite the `armv8a` prefix and the box's aarch64 kernel.
-The source compiles for ARMv7 NEON. CoreELEC startup objects carry ARMv8 attributes.
+The source compiles for ARMv8-A AArch32 with NEON, tuned for Cortex-A73/A53. The module does not load on ARMv7-only CPUs.
 Validate the resulting package on the target CoreELEC image. Generic ARMv7 distributions remain unverified.
 
 `main` holds the source. The `armv7` branch holds the installable add-on (`addon.xml`, `LICENSE.txt`, `visualization.starlight.so`, `resources/`) that `kodi.addons` publishes.

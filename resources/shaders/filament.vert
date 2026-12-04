@@ -1,17 +1,17 @@
 #version 100
 attribute vec2 a_position;
+// Normalised: s along the strip, side (0 or 1), alpha, heat.
+attribute vec4 a_local;
+// Normalised: two wrapped noise flows, the wrapped seed, the flicker phase in turns.
+attribute vec4 a_flow;
 uniform vec2 u_scale;
-attribute vec2 a_local;
-attribute vec4 a_state;
-attribute vec2 a_flow;
-varying vec2 v_position;
-varying vec2 v_local;
-varying vec4 v_state;
-varying vec2 v_flow;
+varying vec2 v_pos;
+varying vec4 v_local;
+varying vec4 v_flow;
 void main() {
-  v_position = a_position;
-  v_local = a_local;
-  v_state = a_state;
-  v_flow = a_flow;
-  gl_Position = vec4(a_position / 360.0 * u_scale, 0.0, 1.0);
+  v_pos = a_position * (1.0 / 360.0);
+  // The quad edge sits at cross = 0.90, where the strip alpha reaches zero.
+  v_local = vec4(a_local.x, a_local.y * 1.8 - 0.9, a_local.zw);
+  v_flow = vec4(a_flow.xyz, a_flow.w * 6.2831853);
+  gl_Position = vec4(v_pos * u_scale, 0.0, 1.0);
 }

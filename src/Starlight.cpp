@@ -4,102 +4,116 @@
 #include <GLES2/gl2.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <mutex>
 #include <string>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
 namespace
 {
-GLuint Compile(GLenum type, const char* source)
-{
-  const GLuint shader = glCreateShader(type);
-  glShaderSource(shader, 1, &source, nullptr);
-  glCompileShader(shader);
-  GLint ok = GL_FALSE;
-  glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
-  if (ok == GL_TRUE)
-    return shader;
-  std::array<char, 1024> message{};
-  glGetShaderInfoLog(shader, message.size(), nullptr, message.data());
-  kodi::Log(ADDON_LOG_ERROR, "Starlight shader compile failed: %s", message.data());
-  glDeleteShader(shader);
-  return 0;
-}
-
-class GLState
+// Kodi's ApplyStateBlock() restores blending, scissor and texture unit 0 after Render().
+// Depth test keeps the saved value; the other touched state returns to Kodi's GUI defaults.
+class GLScope
 {
 public:
-  GLState()
+  GLScope() : m_depth(glIsEnabled(GL_DEPTH_TEST)) {}
+  GLScope(const GLScope&)=delete;
+  GLScope& operator=(const GLScope&)=delete;
+  ~GLScope()
   {
-    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_activeTexture);
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &m_unpack);
-    for(size_t n=0;n<2;++n) { glActiveTexture(GL_TEXTURE0+n); glGetIntegerv(GL_TEXTURE_BINDING_2D,&m_textures[n]); }
-    glActiveTexture(m_activeTexture);
-    glGetIntegerv(GL_CURRENT_PROGRAM, &m_program);
-    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &m_buffer);
-    const GLenum names[] = {GL_BLEND_SRC_RGB, GL_BLEND_DST_RGB, GL_BLEND_SRC_ALPHA,
-                            GL_BLEND_DST_ALPHA, GL_BLEND_EQUATION_RGB, GL_BLEND_EQUATION_ALPHA};
-    for (size_t n = 0; n < m_blend.size(); ++n)
-      glGetIntegerv(names[n], &m_blend[n]);
-    m_depth = glIsEnabled(GL_DEPTH_TEST);
-    m_cull = glIsEnabled(GL_CULL_FACE);
-    m_enabled = glIsEnabled(GL_BLEND);
-    for (GLuint n = 0; n < m_attributes.size(); ++n)
-    {
-      auto& a = m_attributes[n];
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &a.enabled);
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &a.buffer);
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_SIZE, &a.size);
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_TYPE, &a.type);
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &a.normalized);
-      glGetVertexAttribiv(n, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &a.stride);
-      glGetVertexAttribPointerv(n, GL_VERTEX_ATTRIB_ARRAY_POINTER, &a.pointer);
-    }
-  }
-  ~GLState()
-  {
-    for (GLuint n = 0; n < m_attributes.size(); ++n)
-    {
-      const auto& a = m_attributes[n];
-      glBindBuffer(GL_ARRAY_BUFFER, a.buffer);
-      glVertexAttribPointer(n, a.size, a.type, a.normalized, a.stride, a.pointer);
-      if (a.enabled) glEnableVertexAttribArray(n); else glDisableVertexAttribArray(n);
-    }
-    for(size_t n=0;n<2;++n) { glActiveTexture(GL_TEXTURE0+n); glBindTexture(GL_TEXTURE_2D,m_textures[n]); }
-    glActiveTexture(m_activeTexture);
-    glPixelStorei(GL_UNPACK_ALIGNMENT,m_unpack);
-    glBindBuffer(GL_ARRAY_BUFFER, m_buffer);
-    glUseProgram(m_program);
-    glBlendFuncSeparate(m_blend[0], m_blend[1], m_blend[2], m_blend[3]);
-    glBlendEquationSeparate(m_blend[4], m_blend[5]);
-    if (m_depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    if (m_cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
-    if (m_enabled) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    for(GLuint n=0;n<4;++n) glDisableVertexAttribArray(n);
+    glBindBuffer(GL_ARRAY_BUFFER,0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,0);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,0);
+    glUseProgram(0);
+    glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE_MINUS_DST_ALPHA,GL_ONE);
+    if(m_depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
   }
 private:
-  struct Attribute
-  {
-    GLint enabled, buffer, size, type, normalized, stride;
-    void* pointer;
-  };
-  GLint m_program = 0, m_buffer = 0, m_activeTexture=GL_TEXTURE0, m_unpack=4;
-  std::array<GLint,2> m_textures{};
-  std::array<GLint, 6> m_blend{};
-  std::array<Attribute, 4> m_attributes{};
-  GLboolean m_depth = false, m_cull = false, m_enabled = false;
+  GLboolean m_depth;
 };
 
 struct SettingsState
 {
   std::mutex mutex;
   starlight::Settings value;
-  std::string palettePath;
+  // Heat ramp stops for the shaders: bright, mid, hot, cold.
+  std::array<GLfloat,16> palette{};
+  // Render() copies the settings only after a change.
+  std::atomic<unsigned> revision{0};
+  std::string palettePath, paletteDir;
   time_t paletteSec = 0;
   long paletteNsec = 0;
+  int notify=-1, watch=-1;
   std::chrono::steady_clock::time_point lastPoll{};
+  SettingsState() { Changed(); }
+  SettingsState(const SettingsState&)=delete;
+  SettingsState& operator=(const SettingsState&)=delete;
+  ~SettingsState() { if(notify>=0) close(notify); }
+  // Call with the mutex held after value changes.
+  void Changed()
+  {
+    constexpr float temperatures[]={.72f,.28f,1,0};
+    for(size_t n=0;n<4;++n)
+    {
+      const auto c=value.Heat(temperatures[n]);
+      palette[n*4]=c[0]; palette[n*4+1]=c[1]; palette[n*4+2]=c[2]; palette[n*4+3]=1;
+    }
+    revision.fetch_add(1,std::memory_order_release);
+  }
+  // True when palette.txt may have changed. Sets bypassMtime on an active inotify event.
+  bool PaletteEvent(bool& bypassMtime)
+  {
+    bypassMtime=false;
+    if(notify<0)
+    {
+      notify=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+      if(notify<0) return true;
+    }
+    if(watch<0)
+    {
+      watch=inotify_add_watch(notify,paletteDir.c_str(),IN_CLOSE_WRITE|IN_MOVED_TO|IN_DELETE|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+      // A change before the watch started needs one mtime check.
+      return true;
+    }
+    bool changed=false;
+    alignas(inotify_event) char buffer[4096];
+    for(ssize_t size;(size=read(notify,buffer,sizeof(buffer)))>0;)
+      for(ssize_t offset=0;offset<size;)
+      {
+        const auto* event=reinterpret_cast<const inotify_event*>(buffer+offset);
+        if(event->mask&IN_Q_OVERFLOW)
+        {
+          changed=true;
+          bypassMtime=true;
+        }
+        else if(event->wd==watch && event->mask&(IN_IGNORED|IN_DELETE_SELF|IN_MOVE_SELF))
+        {
+          // The folder moved or vanished: drop the watch; the next poll adds a new one.
+          changed=true;
+          bypassMtime=true;
+          if(!(event->mask&IN_IGNORED)) inotify_rm_watch(notify,watch);
+          watch=-1;
+        }
+        else if(event->len && std::strcmp(event->name,"palette.txt")==0)
+        {
+          changed=true;
+          if(event->mask&(IN_CLOSE_WRITE|IN_MOVED_TO))
+            bypassMtime=true;
+        }
+        offset+=sizeof(inotify_event)+event->len;
+      }
+    return changed;
+  }
   void ReadPaletteFile(bool force)
   {
     const auto now = std::chrono::steady_clock::now();
@@ -107,24 +121,29 @@ struct SettingsState
       return;
     lastPoll = now;
     if (palettePath.empty())
+    {
+      paletteDir = kodi::addon::GetUserPath();
       palettePath = kodi::addon::GetUserPath("palette.txt");
-    if (palettePath.empty())
+    }
+    bool bypassMtime = false;
+    const bool event = PaletteEvent(bypassMtime);
+    if (!force && !event)
       return;
     struct stat st{};
     if (stat(palettePath.c_str(), &st) != 0)
       return;
-    if (!force && st.st_mtim.tv_sec == paletteSec && st.st_mtim.tv_nsec == paletteNsec)
+    if (!force && !bypassMtime && st.st_mtim.tv_sec == paletteSec && st.st_mtim.tv_nsec == paletteNsec)
       return;
     std::ifstream input(palettePath);
     std::string line;
     if (!std::getline(input, line))
       return;
+    // Record the mtime once a line is read, so malformed content is read once per change.
+    paletteSec = st.st_mtim.tv_sec;
+    paletteNsec = st.st_mtim.tv_nsec;
     std::lock_guard<std::mutex> guard(mutex);
     if (value.ApplyPaletteLine(line))
-    {
-      paletteSec = st.st_mtim.tv_sec;
-      paletteNsec = st.st_mtim.tv_nsec;
-    }
+      Changed();
   }
   void Read()
   {
@@ -146,6 +165,7 @@ struct SettingsState
       if(!stop4.empty()) value.Apply("theme_stop4",stop4);
       value.Apply("color_mode",std::to_string(colorMode));
       value.lively=lively;
+      Changed();
     }
     ReadPaletteFile(true);
   }
@@ -162,18 +182,24 @@ public:
   ~Starlight() override
   {
     if(!m_attempted) return;
-    if(m_buffers[0] || m_buffers[1] || m_buffers[2]) glDeleteBuffers(3,m_buffers.data());
-    if(m_textures[0] || m_textures[1]) glDeleteTextures(2,m_textures.data());
+    glDeleteBuffers(m_buffers.size(),m_buffers.data());
+    glDeleteTextures(m_textures.size(),m_textures.data());
     for(const auto& p:m_programs) if(p.id) glDeleteProgram(p.id);
   }
   bool Start(int channels,int sampleRate,int,const std::string&) override
   {
     m_settings.Read();
-    std::lock_guard<std::mutex> guard(m_mutex);
-    m_reset=true;
+    bool started=false;
+    {
+      std::lock_guard<std::mutex> audio(m_audioMutex);
+      started=m_spectrum.Reset(channels,sampleRate);
+      std::lock_guard<std::mutex> guard(m_mutex);
+      m_levels.fill(0); m_features={};
+      m_reset=true;
+      m_audio=Clock::now();
+    }
     m_frame=Clock::now();
-    m_audio=m_frame;
-    m_started=m_spectrum.Reset(channels,sampleRate);
+    m_started=started;
     return m_started;
   }
   void Stop() override
@@ -182,163 +208,271 @@ public:
   }
   void AudioData(const float* data,size_t count) override
   {
+    // Analysis runs under the audio lock only; Render() waits at most for the snapshot copy.
+    std::lock_guard<std::mutex> audio(m_audioMutex);
+    const bool analysed=m_spectrum.Push(data,count);
+    const auto now=Clock::now();
     std::lock_guard<std::mutex> guard(m_mutex);
-    m_spectrum.Push(data,count); m_audio=Clock::now();
+    if(analysed) { m_levels=m_spectrum.Levels(); m_features=m_spectrum.Features(); }
+    m_audio=now;
   }
-  bool IsDirty() override { return m_started && Clock::now()-m_frame>=std::chrono::milliseconds(16); }
+  // Kodi paces the GUI to the display refresh; a started instance redraws every frame.
+  bool IsDirty() override { return m_started; }
   void Render() override
   {
+    if(m_attempted && !m_ready) return;
+    // One state scope covers lazy initialisation and the first frame.
+    const GLScope scope;
     if(!m_attempted)
     {
       m_attempted=true;
-      const GLState initState;
       Initialize();
+      if(!m_ready) return;
     }
-    if(!m_ready || Width()<=0 || Height()<=0) return;
+    if(Width()<=0 || Height()<=0) return;
     const auto now=Clock::now();
     const float dt=std::clamp(std::chrono::duration<float>(now-m_frame).count(),0.0f,.1f);
     m_frame=now;
     std::array<float,starlight::Spectrum::Bars> levels;
     starlight::AudioFeatures audio;
+    bool reset=false,silent=false;
     {
       std::lock_guard<std::mutex> guard(m_mutex);
-      levels=m_spectrum.Levels(); audio=m_spectrum.Features();
-      if(m_reset)
-      {
-        m_solar.Reset(static_cast<uint32_t>(now.time_since_epoch().count())); m_reset=false;
-      }
-      if(now-m_audio>std::chrono::milliseconds(200))
-      {
-        levels.fill(0);
-        const auto bass=audio.bassSerial,transient=audio.transientSerial;
-        audio={}; audio.bassSerial=bass; audio.transientSerial=transient;
-      }
+      levels=m_levels; audio=m_features;
+      reset=m_reset; m_reset=false;
+      silent=now-m_audio>std::chrono::milliseconds(200);
     }
+    if(silent)
+    {
+      levels.fill(0);
+      const auto bass=audio.bassSerial,transient=audio.transientSerial;
+      audio={}; audio.bassSerial=bass; audio.transientSerial=transient;
+    }
+    if(reset) m_solar.Reset(static_cast<uint32_t>(now.time_since_epoch().count()));
     m_settings.ReadPaletteFile(false);
-    starlight::Settings settings;
-    { std::lock_guard<std::mutex> guard(m_settings.mutex); settings=m_settings.value; }
-    m_solar.Update(dt,audio,levels,settings);
-    const GLState state;
+    bool uniforms=false;
+    if(m_settings.revision.load(std::memory_order_acquire)!=m_revision)
+    {
+      std::lock_guard<std::mutex> guard(m_settings.mutex);
+      m_config=m_settings.value; m_palette=m_settings.palette;
+      m_revision=m_settings.revision.load(std::memory_order_relaxed);
+      uniforms=true;
+    }
+    m_solar.Update(dt,audio,levels,m_config);
+    const float size=std::min(Width(),Height()),sx=size/Width(),sy=size/Height();
+    if(sx!=m_scale[0] || sy!=m_scale[1]) { m_scale={sx,sy}; uniforms=true; }
+    if(uniforms)
+      for(const auto& p:m_programs)
+      {
+        glUseProgram(p.id); glUniform2f(p.scale,sx,sy); glUniform4fv(p.palette,4,m_palette.data());
+      }
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,m_textures[0]);
-    std::array<uint8_t,256> spectrum{};
-    for(size_t n=0;n<256;++n)
+    std::array<uint8_t,256> spectrum;
+    const auto& display=m_solar.Display();
+    for(unsigned n=0;n<spectrum.size();++n)
     {
-      const float position=(n+.5f)*160/256;
-      const size_t first=static_cast<size_t>(position)%160,next=(first+1)%160;
-      const float f=position-std::floor(position);
-      spectrum[n]=static_cast<uint8_t>(255*(m_solar.Display()[first]*(1-f)+m_solar.Display()[next]*f));
+      // Texel centre (n + 0.5) * 160 / 256 in exact 1/512 steps.
+      const unsigned position=(2*n+1)*160,first=position>>9,next=first+1==display.size()?0:first+1;
+      const float f=(position&511)*(1.0f/512);
+      spectrum[n]=static_cast<uint8_t>(255*(display[first]*(1-f)+display[next]*f));
     }
-    glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,m_textures[SpectrumTexture]);
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,1,GL_LUMINANCE,GL_UNSIGNED_BYTE,spectrum.data());
-    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,m_textures[1]);
-    const float scale=std::min(Width(),Height());
-    const float sx=scale/Width(),sy=scale/Height(),t=m_solar.Time();
-    const auto bright=settings.Heat(.72f),mid=settings.Heat(.28f),hot=settings.Heat(1),cold=settings.Heat(0);
-    const GLfloat palette[]={bright[0],bright[1],bright[2],1,
-      mid[0],mid[1],mid[2],1,
-      hot[0],hot[1],hot[2],1,cold[0],cold[1],cold[2],1};
-    auto use=[&](size_t index)
-    {
-      const auto& p=m_programs[index]; glUseProgram(p.id);
-      glUniform2f(p.scale,sx,sy); glUniform4fv(p.palette,4,palette);
-    };
-    use(0);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,m_textures[TurbulenceTexture]);
+    const float t=m_solar.Time();
     const auto& corona=m_programs[0];
+    glUseProgram(corona.id);
     const float rotation=t*.017f+.011f*std::sin(t*.37f)+.008f*std::sin(t*.11f);
     const float flow=t*.084f+.022f*std::sin(t*.51f);
     glUniform2f(corona.flow,-rotation-std::floor(-rotation),-flow-std::floor(-flow));
-    glUniform1f(corona.bass,audio.bass);
     glUniform2f(corona.weather,1+.22f*std::sin(t*.28f)+.11f*std::sin(t*.71f),.66f+.34f*audio.loudness);
     std::array<GLfloat,16> spots{}; size_t spot=0;
     for(const auto& event:m_solar.Events())
-      if(event.life>0 && (event.kind==starlight::EventKind::Flare || event.kind==starlight::EventKind::Eruption) && spot<4)
-      { spots[spot*4]=event.angle; spots[spot*4+1]=std::exp(-event.age/.21f)*event.strength; ++spot; }
+      if(spot<4 && event.life>0 && (event.kind==starlight::EventKind::Flare || event.kind==starlight::EventKind::Eruption))
+      {
+        // Dormant flares leave the slots to active ones.
+        const float intensity=std::exp(-event.age/.21f)*event.strength;
+        if(intensity<=.005f) continue;
+        spots[spot*4]=std::cos(event.angle); spots[spot*4+1]=std::sin(event.angle); spots[spot*4+2]=intensity; ++spot;
+      }
     glUniform4fv(corona.hotspots,4,spots.data());
-    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[0]);
-    Attributes({2,0,0,0},2*sizeof(float)); glDrawArrays(GL_TRIANGLES,0,768);
-    if(m_solar.RibbonCount())
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[CoronaBuffer]);
+    Layout({{2,GL_FLOAT,GL_FALSE,0},{1,GL_FLOAT,GL_FALSE,2*sizeof(float)}},3*sizeof(float));
+    glDrawArrays(GL_TRIANGLE_STRIP,0,CoronaVertices);
+    const size_t ribbons=m_solar.RibbonCount(),sprites=m_solar.SpriteCount();
+    if(!ribbons && !sprites) return;
+    // A three-slot ring keeps each upload away from buffers that earlier frames still read.
+    m_slot=(m_slot+1)%Ring;
+    glBindTexture(GL_TEXTURE_2D,m_textures[NoiseTexture]);
+    if(ribbons)
     {
-      use(1); glBindBuffer(GL_ARRAY_BUFFER,m_buffers[1]);
-      glBufferSubData(GL_ARRAY_BUFFER,0,m_solar.RibbonCount()*sizeof(starlight::RibbonVertex),m_solar.Ribbons().data());
-      Attributes({2,2,4,2},sizeof(starlight::RibbonVertex));
-      glDrawArrays(GL_TRIANGLES,0,m_solar.RibbonCount());
+      using starlight::RibbonVertex;
+      glUseProgram(m_programs[1].id);
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[RibbonRing+m_slot]);
+      glBufferSubData(GL_ARRAY_BUFFER,0,ribbons*sizeof(RibbonVertex),m_solar.Ribbons().data());
+      Layout({{2,GL_FLOAT,GL_FALSE,0},{4,GL_UNSIGNED_SHORT,GL_TRUE,offsetof(RibbonVertex,s)},
+              {4,GL_UNSIGNED_SHORT,GL_TRUE,offsetof(RibbonVertex,flow1)}},sizeof(RibbonVertex));
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[RibbonIndices]);
+      glDrawElements(GL_TRIANGLES,m_solar.RibbonIndexCount(),GL_UNSIGNED_SHORT,nullptr);
     }
-    if(m_solar.SpriteCount())
+    if(sprites)
     {
-      use(2); glBindBuffer(GL_ARRAY_BUFFER,m_buffers[2]);
-      glBufferSubData(GL_ARRAY_BUFFER,0,m_solar.SpriteCount()*sizeof(starlight::SpriteVertex),m_solar.Sprites().data());
-      Attributes({2,2,2,0},sizeof(starlight::SpriteVertex));
-      glDrawArrays(GL_TRIANGLES,0,m_solar.SpriteCount());
+      using starlight::SpriteVertex;
+      glUseProgram(m_programs[2].id);
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[SpriteRing+m_slot]);
+      glBufferSubData(GL_ARRAY_BUFFER,0,sprites*sizeof(SpriteVertex),m_solar.Sprites().data());
+      Layout({{2,GL_FLOAT,GL_FALSE,0},{2,GL_FLOAT,GL_FALSE,offsetof(SpriteVertex,u)},
+              {2,GL_FLOAT,GL_FALSE,offsetof(SpriteVertex,alpha)}},sizeof(SpriteVertex));
+      glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[SpriteIndices]);
+      glDrawElements(GL_TRIANGLES,m_solar.SpriteIndexCount(),GL_UNSIGNED_SHORT,nullptr);
     }
   }
 private:
-  static void Attributes(const std::array<GLint,4>& widths,GLsizei stride)
+  struct Attribute { GLint size; GLenum type; GLboolean normalized; size_t offset; };
+  static void Layout(std::initializer_list<Attribute> attributes,GLsizei stride)
   {
-    size_t offset=0;
-    for(GLuint n=0;n<4;++n)
+    GLuint n=0;
+    for(const auto& a:attributes)
     {
-      if(widths[n]) { glEnableVertexAttribArray(n); glVertexAttribPointer(n,widths[n],GL_FLOAT,GL_FALSE,stride,reinterpret_cast<void*>(offset*sizeof(float))); offset+=widths[n]; }
-      else glDisableVertexAttribArray(n);
+      glEnableVertexAttribArray(n);
+      glVertexAttribPointer(n,a.size,a.type,a.normalized,stride,reinterpret_cast<const void*>(a.offset));
+      ++n;
     }
+    for(;n<4;++n) glDisableVertexAttribArray(n);
   }
-  bool Program(size_t index,const char* vertexSource,const char* fragmentSource,const std::array<const char*,4>& attributes)
+  bool Programs()
   {
-    const GLuint vertex=Compile(GL_VERTEX_SHADER,vertexSource),fragment=Compile(GL_FRAGMENT_SHADER,fragmentSource);
-    if(!vertex || !fragment) { if(vertex) glDeleteShader(vertex); if(fragment) glDeleteShader(fragment); return false; }
-    auto& p=m_programs[index]; p.id=glCreateProgram();
-    glAttachShader(p.id,vertex); glAttachShader(p.id,fragment);
-    for(GLuint n=0;n<4;++n) if(attributes[n]) glBindAttribLocation(p.id,n,attributes[n]);
-    glLinkProgram(p.id); glDeleteShader(vertex); glDeleteShader(fragment);
-    GLint ok=GL_FALSE; glGetProgramiv(p.id,GL_LINK_STATUS,&ok);
-    if(!ok) { kodi::Log(ADDON_LOG_ERROR,"Starlight solar shader link failed"); return false; }
-    glUseProgram(p.id);
-    p.scale=glGetUniformLocation(p.id,"u_scale"); p.palette=glGetUniformLocation(p.id,"u_palette[0]");
-    p.flow=glGetUniformLocation(p.id,"u_flow"); p.bass=glGetUniformLocation(p.id,"u_bass");
-    p.weather=glGetUniformLocation(p.id,"u_weather"); p.hotspots=glGetUniformLocation(p.id,"u_hotspots[0]");
-    glUniform1i(glGetUniformLocation(p.id,"u_spectrum"),0); glUniform1i(glGetUniformLocation(p.id,"u_noise"),1);
-    return true;
+    struct Source { const char* vertex; const char* fragment; std::array<const char*,3> attributes; };
+    const std::array<Source,3> sources{{
+      {starlight::CoronaVertex,starlight::CoronaFragment,{"a_position","a_band",nullptr}},
+      {starlight::FilamentVertex,starlight::FilamentFragment,{"a_position","a_local","a_flow"}},
+      {starlight::PlasmaVertex,starlight::PlasmaFragment,{"a_position","a_local","a_life"}}}};
+    // Submit every compile and link before the first status query, so the driver can overlap them.
+    std::array<GLuint,6> shaders{};
+    for(size_t n=0;n<sources.size();++n)
+    {
+      shaders[n*2]=glCreateShader(GL_VERTEX_SHADER);
+      shaders[n*2+1]=glCreateShader(GL_FRAGMENT_SHADER);
+      glShaderSource(shaders[n*2],1,&sources[n].vertex,nullptr);
+      glShaderSource(shaders[n*2+1],1,&sources[n].fragment,nullptr);
+      glCompileShader(shaders[n*2]);
+      glCompileShader(shaders[n*2+1]);
+    }
+    for(size_t n=0;n<sources.size();++n)
+    {
+      auto& p=m_programs[n]; p.id=glCreateProgram();
+      glAttachShader(p.id,shaders[n*2]); glAttachShader(p.id,shaders[n*2+1]);
+      for(GLuint a=0;a<3;++a) if(sources[n].attributes[a]) glBindAttribLocation(p.id,a,sources[n].attributes[a]);
+      glLinkProgram(p.id);
+    }
+    bool ok=true;
+    for(const GLuint shader:shaders)
+    {
+      GLint status=GL_FALSE; glGetShaderiv(shader,GL_COMPILE_STATUS,&status);
+      if(status!=GL_TRUE)
+      {
+        std::array<char,1024> message{};
+        glGetShaderInfoLog(shader,message.size(),nullptr,message.data());
+        kodi::Log(ADDON_LOG_ERROR,"Starlight shader compile failed: %s",message.data());
+        ok=false;
+      }
+      glDeleteShader(shader);
+    }
+    for(auto& p:m_programs)
+    {
+      GLint status=GL_FALSE; glGetProgramiv(p.id,GL_LINK_STATUS,&status);
+      if(status!=GL_TRUE) { kodi::Log(ADDON_LOG_ERROR,"Starlight solar shader link failed"); ok=false; continue; }
+      glUseProgram(p.id);
+      p.scale=glGetUniformLocation(p.id,"u_scale"); p.palette=glGetUniformLocation(p.id,"u_palette[0]");
+      p.flow=glGetUniformLocation(p.id,"u_flow"); p.weather=glGetUniformLocation(p.id,"u_weather");
+      p.hotspots=glGetUniformLocation(p.id,"u_hotspots[0]");
+      glUniform1i(glGetUniformLocation(p.id,"u_spectrum"),0);
+      glUniform1i(glGetUniformLocation(p.id,"u_noise"),1);
+      glUniform1i(glGetUniformLocation(p.id,"u_turbulence"),1);
+    }
+    glReleaseShaderCompiler();
+    return ok;
   }
   void Initialize()
   {
-    if(!Program(0,starlight::CoronaVertex,starlight::CoronaFragment,{"a_position",nullptr,nullptr,nullptr}) ||
-       !Program(1,starlight::FilamentVertex,starlight::FilamentFragment,{"a_position","a_local","a_state","a_flow"}) ||
-       !Program(2,starlight::PlasmaVertex,starlight::PlasmaFragment,{"a_position","a_local","a_life",nullptr})) return;
-    std::array<float,768*2> ring{}; size_t vertex=0;
-    for(size_t n=0;n<128;++n)
-      for(size_t k:{0,1,2,2,1,3})
-      {
-        const float angle=6.28318530718f*(n+k/2)/128,radius=(k%2?326.f:180.f)/360;
-        ring[vertex++]=std::cos(angle)*radius; ring[vertex++]=std::sin(angle)*radius;
-      }
-    glGenBuffers(3,m_buffers.data());
-    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[0]); glBufferData(GL_ARRAY_BUFFER,sizeof(ring),ring.data(),GL_STATIC_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[1]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Ribbons()),nullptr,GL_DYNAMIC_DRAW);
-    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[2]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Sprites()),nullptr,GL_DYNAMIC_DRAW);
-    std::array<uint8_t,64*64*4> noise{}; starlight::MakeNoise(noise);
-    std::array<uint8_t,256> spectrum{}; glGenTextures(2,m_textures.data());
-    glPixelStorei(GL_UNPACK_ALIGNMENT,1);
-    for(size_t n=0;n<2;++n)
+    using starlight::Solar;
+    if(!Programs()) return;
+    // Annulus strip from radius 180 to 317.5: the 128-gon edges stay outside radius 317, where alpha ends.
+    std::array<float,CoronaVertices*3> ring{};
+    for(size_t n=0,v=0;n<=128;++n)
     {
-      glActiveTexture(GL_TEXTURE0+n); glBindTexture(GL_TEXTURE_2D,m_textures[n]);
+      const float angle=6.28318530718f*(n%128)/128,band=.25f-n/128.f;
+      for(const float radius:{180.f/360,317.5f/360})
+      {
+        ring[v++]=std::cos(angle)*radius; ring[v++]=std::sin(angle)*radius; ring[v++]=band;
+      }
+    }
+    glGenBuffers(m_buffers.size(),m_buffers.data());
+    glBindBuffer(GL_ARRAY_BUFFER,m_buffers[CoronaBuffer]); glBufferData(GL_ARRAY_BUFFER,sizeof(ring),ring.data(),GL_STATIC_DRAW);
+    for(size_t slot=0;slot<Ring;++slot)
+    {
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[RibbonRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Ribbons()),nullptr,GL_DYNAMIC_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[SpriteRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Sprites()),nullptr,GL_DYNAMIC_DRAW);
+    }
+    // Quad q of a group starts at cross-section pair q: ribbon blocks hold 16 quads, sprites 1.
+    auto quads=[](size_t count,size_t perGroup,size_t groupVertices)
+    {
+      std::vector<uint16_t> indices; indices.reserve(count*6);
+      for(size_t q=0;q<count;++q)
+      {
+        const size_t base=q/perGroup*groupVertices+q%perGroup*2;
+        for(const size_t k:{0,1,2,2,1,3}) indices.push_back(static_cast<uint16_t>(base+k));
+      }
+      return indices;
+    };
+    const auto ribbonIndices=quads(Solar::MaxRibbonBlocks*Solar::BlockSegments,Solar::BlockSegments,Solar::BlockVertices);
+    const auto spriteIndices=quads(Solar::MaxSprites,1,4);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[RibbonIndices]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,ribbonIndices.size()*sizeof(uint16_t),ribbonIndices.data(),GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[SpriteIndices]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER,spriteIndices.size()*sizeof(uint16_t),spriteIndices.data(),GL_STATIC_DRAW);
+    std::array<uint8_t,64*64*4> noise{}; starlight::MakeNoise(noise);
+    const auto turbulence=starlight::MakeTurbulence(noise);
+    const std::array<uint8_t,256> spectrum{};
+    glGenTextures(m_textures.size(),m_textures.data());
+    auto texture=[&](size_t index,GLenum format,GLsizei width,GLsizei height,const uint8_t* pixels)
+    {
+      glBindTexture(GL_TEXTURE_2D,m_textures[index]);
       glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
       glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
-      const GLenum format=n?GL_RGBA:GL_LUMINANCE;
-      glTexImage2D(GL_TEXTURE_2D,0,format,n?64:256,n?64:1,0,format,GL_UNSIGNED_BYTE,n?noise.data():spectrum.data());
-    }
-    m_ready=m_buffers[0] && m_buffers[1] && m_buffers[2] && m_textures[0] && m_textures[1];
+      glTexImage2D(GL_TEXTURE_2D,0,format,width,height,0,format,GL_UNSIGNED_BYTE,pixels);
+    };
+    // Every row is a multiple of 8 bytes, so any GL_UNPACK_ALIGNMENT reads the rows correctly.
+    glActiveTexture(GL_TEXTURE0);
+    texture(SpectrumTexture,GL_LUMINANCE,256,1,spectrum.data());
+    texture(NoiseTexture,GL_RGBA,64,64,noise.data());
+    texture(TurbulenceTexture,GL_LUMINANCE_ALPHA,starlight::TurbulenceSize,starlight::TurbulenceSize,turbulence.data());
+    m_ready=std::all_of(m_buffers.begin(),m_buffers.end(),[](GLuint id){return id!=0;}) &&
+            std::all_of(m_textures.begin(),m_textures.end(),[](GLuint id){return id!=0;});
   }
-  struct Shader { GLuint id=0; GLint scale=-1,palette=-1,flow=-1,bass=-1,weather=-1,hotspots=-1; };
+  static constexpr size_t Ring=3, CoronaVertices=258;
+  enum : size_t { CoronaBuffer, RibbonIndices, SpriteIndices, RibbonRing, SpriteRing=RibbonRing+Ring, BufferCount=SpriteRing+Ring };
+  enum : size_t { SpectrumTexture, NoiseTexture, TurbulenceTexture, TextureCount };
+  struct Shader { GLuint id=0; GLint scale=-1,palette=-1,flow=-1,weather=-1,hotspots=-1; };
   using Clock=std::chrono::steady_clock;
   SettingsState& m_settings;
+  // Lock order: m_audioMutex, then m_mutex. Render() takes m_mutex only.
+  std::mutex m_audioMutex;
   std::mutex m_mutex;
   starlight::Spectrum m_spectrum;
+  std::array<float,starlight::Spectrum::Bars> m_levels{};
+  starlight::AudioFeatures m_features{};
   starlight::Solar m_solar;
+  starlight::Settings m_config;
+  std::array<GLfloat,16> m_palette{};
+  unsigned m_revision=0;
+  std::array<float,2> m_scale{};
   Clock::time_point m_frame{},m_audio{};
   std::array<Shader,3> m_programs{};
-  std::array<GLuint,3> m_buffers{};
-  std::array<GLuint,2> m_textures{};
+  std::array<GLuint,BufferCount> m_buffers{};
+  std::array<GLuint,TextureCount> m_textures{};
+  size_t m_slot=0;
   bool m_ready=false,m_reset=false,m_attempted=false,m_started=false;
 };
 class Addon final : public kodi::addon::CAddonBase
@@ -352,12 +486,15 @@ public:
   ADDON_STATUS SetSetting(const std::string& name,const kodi::addon::CSettingValue& value) override
   {
     std::lock_guard<std::mutex> guard(m_settings.mutex);
+    bool applied=false;
     if(name=="intensity" || name=="color_mode")
-      return m_settings.value.Apply(name,std::to_string(value.GetInt()))?ADDON_STATUS_OK:ADDON_STATUS_UNKNOWN;
-    if(name!="theme_accent" && name!="theme_accent2" &&
-       name!="theme_stop1" && name!="theme_stop2" && name!="theme_stop3" && name!="theme_stop4")
-      return ADDON_STATUS_UNKNOWN;
-    return m_settings.value.Apply(name,value.GetString())?ADDON_STATUS_OK:ADDON_STATUS_UNKNOWN;
+      applied=m_settings.value.Apply(name,std::to_string(value.GetInt()));
+    else if(name=="theme_accent" || name=="theme_accent2" ||
+            name=="theme_stop1" || name=="theme_stop2" || name=="theme_stop3" || name=="theme_stop4")
+      applied=m_settings.value.Apply(name,value.GetString());
+    if(!applied) return ADDON_STATUS_UNKNOWN;
+    m_settings.Changed();
+    return ADDON_STATUS_OK;
   }
 private:
   SettingsState m_settings;
