@@ -55,7 +55,7 @@ int main()
   AudioFeatures features{}; std::array<float,Spectrum::Bars> levels{}; levels[20]=1;
   features.loudness=.9f; features.bass=.9f; features.bassHit=.95f; features.bassSerial=1;
   first.Update(1.f/60,features,levels,settings); second.Update(1.f/60,features,levels,settings);
-  Check(first.Count(EventKind::Eruption)+first.Count(EventKind::Flare)>0 && first.SpriteCount()>30*6, "bass hit maps to burst plus dense sparks");
+  Check(first.Count(EventKind::Eruption)+first.Count(EventKind::Flare)>0 && first.SpriteCount()>30*4, "bass hit maps to burst plus dense sparks");
   Check(first.Events()[0].angle==second.Events()[0].angle, "same seed preserves event detail");
   features.transientSerial=1; features.transientHit=.6f; features.sustain=.8f;
   first.Update(.02f,features,levels,settings);

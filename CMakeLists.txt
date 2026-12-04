@@ -5,11 +5,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(STARLIGHT_BUILD_ADDON "Build the Kodi GLES add-on" ON)
 include(CTest)
+include(CheckIPOSupported)
+check_ipo_supported(RESULT STARLIGHT_LTO OUTPUT STARLIGHT_LTO_ERROR LANGUAGES CXX)
+if(STARLIGHT_LTO)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+else()
+  message(STATUS "LTO disabled: ${STARLIGHT_LTO_ERROR}")
+endif()
+# No errno writes and no trap semantics, so libm calls inline; FMA contraction is allowed.
+# Never add -ffast-math or -ffinite-math-only: the audio and event code guards NaN and Inf.
+set(STARLIGHT_MATH_FLAGS -fno-math-errno -fno-trapping-math -ffp-contract=fast)
 
 add_library(starlight_spectrum STATIC src/Spectrum.cpp src/Solar.cpp)
-set_target_properties(starlight_spectrum PROPERTIES POSITION_INDEPENDENT_CODE ON)
+set_target_properties(starlight_spectrum PROPERTIES POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
 target_include_directories(starlight_spectrum PUBLIC src)
-target_compile_options(starlight_spectrum PRIVATE -Wall -Wextra -Werror)
+target_compile_options(starlight_spectrum PRIVATE -Wall -Wextra -Werror ${STARLIGHT_MATH_FLAGS})
 
 if(STARLIGHT_BUILD_ADDON)
   find_path(KODI_INCLUDE_DIR kodi/addon-instance/Visualization.h REQUIRED)
@@ -34,7 +45,7 @@ if(STARLIGHT_BUILD_ADDON)
   target_include_directories(visualization.starlight PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   target_compile_definitions(visualization.starlight PRIVATE
     BUILD_KODI_ADDON TARGET_POSIX TARGET_LINUX ADDON_INSTANCE_VERSION_VISUALIZATION_USED)
-  target_compile_options(visualization.starlight PRIVATE -Wall -Wextra -Werror)
+  target_compile_options(visualization.starlight PRIVATE -Wall -Wextra -Werror ${STARLIGHT_MATH_FLAGS})
   target_link_libraries(visualization.starlight PRIVATE starlight_spectrum ${GLES_LIBRARY} Threads::Threads)
   target_link_options(visualization.starlight PRIVATE -Wl,--no-undefined)
   install(TARGETS visualization.starlight LIBRARY DESTINATION visualization.starlight)

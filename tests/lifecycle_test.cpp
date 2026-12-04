@@ -3,6 +3,7 @@
 #include <kodi/versions.h>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <iostream>
 #include <thread>
@@ -51,6 +52,12 @@ void FreeString(const KODI_ADDON_BACKEND_HDL, char* value)
   std::free(value);
 }
 
+// Start() reads palette.txt from the add-on user folder.
+char* GetUserPath(const KODI_ADDON_BACKEND_HDL)
+{
+  return strdup("/nonexistent/starlight-lifecycle-test/");
+}
+
 void WaitForFrame()
 {
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -74,6 +81,7 @@ int main(int argc, char** argv)
   AddonToKodiFuncTable_kodi_addon kodiAddon{};
   kodiAddon.get_setting_int = GetSettingInt;
   kodiAddon.get_setting_string = GetSettingString;
+  kodiAddon.get_user_path = GetUserPath;
   AddonToKodiFuncTable_Addon host{};
   host.addon_log_msg = Log;
   host.free_string = FreeString;
@@ -117,13 +125,10 @@ int main(int argc, char** argv)
     WaitForFrame();
     Check(!callbacks.is_dirty(instance.hdl), "failed Start requests no redraw");
 
-    const auto beforeStart = std::chrono::steady_clock::now();
     Check(callbacks.start(instance.hdl, 2, 48000, 32, "valid"), "accept valid Start");
-    const bool earlyDirty = callbacks.is_dirty(instance.hdl);
-    if (std::chrono::steady_clock::now() - beforeStart < std::chrono::milliseconds(16))
-      Check(!earlyDirty, "Start preserves the frame interval");
+    Check(callbacks.is_dirty(instance.hdl), "valid Start requests a redraw on the next frame");
     WaitForFrame();
-    Check(callbacks.is_dirty(instance.hdl), "valid Start requests a timed redraw");
+    Check(callbacks.is_dirty(instance.hdl), "started instance keeps requesting redraws");
 
     callbacks.stop(instance.hdl);
     for (int query = 0; query < 2; ++query)

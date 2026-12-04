@@ -4,85 +4,190 @@
 
 namespace starlight
 {
-bool Spectrum::Reset(int channels, int sampleRate)
+namespace
 {
-  m_channels = 0;
-  m_used = 0;
-  m_levels.fill(0);
-  m_previous.fill(0);
-  m_features={};
-  m_bassAverage=m_bassWait=m_transientWait=m_held=m_padHeld=0;
-  if (channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 384000)
-    return false;
-  m_channels = channels;
-  m_dt=static_cast<float>(Window)/sampleRate;
+constexpr size_t Window = Spectrum::Window;
+struct Tables
+{
+  std::array<float, Window> window{};
+  std::array<uint16_t, Window> reverse{};
+  // The stage with butterfly half-size h reads twiddles [h - 1, 2h - 1).
+  std::array<float, Window - 1> twiddleRe{}, twiddleIm{};
+};
+
+Tables MakeTables()
+{
+  Tables t;
   constexpr float tau = 6.28318530718f;
   for (size_t n = 0; n < Window; ++n)
   {
-    m_window[n] = .5f - .5f * std::cos(tau * n / (Window - 1));
+    t.window[n] = .5f - .5f * std::cos(tau * n / (Window - 1));
     size_t source = n, reversed = 0;
     for (size_t bit = Window; bit > 1; bit >>= 1)
     {
       reversed = (reversed << 1) | (source & 1);
       source >>= 1;
     }
-    m_reverse[n] = reversed;
+    t.reverse[n] = static_cast<uint16_t>(reversed);
   }
-  for (size_t n = 0; n < m_roots.size(); ++n)
-    m_roots[n] = std::polar(1.0f, -tau * n / Window);
+  for (size_t half = 1; half < Window; half *= 2)
+    for (size_t n = 0; n < half; ++n)
+    {
+      const double angle = -6.283185307179586 * n / (2 * half);
+      t.twiddleRe[half - 1 + n] = static_cast<float>(std::cos(angle));
+      t.twiddleIm[half - 1 + n] = static_cast<float>(std::sin(angle));
+    }
+  return t;
+}
+
+const Tables& FftTables()
+{
+  static const Tables tables = MakeTables();
+  return tables;
+}
+
+void Transform(float* __restrict re, float* __restrict im, const Tables& t)
+{
+  for (size_t half = 1; half < Window; half *= 2)
+  {
+    const float* wr = t.twiddleRe.data() + half - 1;
+    const float* wi = t.twiddleIm.data() + half - 1;
+    for (size_t base = 0; base < Window; base += 2 * half)
+    {
+      float* __restrict ar = re + base;
+      float* __restrict ai = im + base;
+      float* __restrict br = ar + half;
+      float* __restrict bi = ai + half;
+      for (size_t n = 0; n < half; ++n)
+      {
+        const float tr = br[n] * wr[n] - bi[n] * wi[n];
+        const float ti = br[n] * wi[n] + bi[n] * wr[n];
+        br[n] = ar[n] - tr;
+        bi[n] = ai[n] - ti;
+        ar[n] += tr;
+        ai[n] += ti;
+      }
+    }
+  }
+}
+}
+
+bool Spectrum::Reset(int channels, int sampleRate)
+{
+  m_channels = 0;
+  m_used = 0;
+  m_squares = 0;
+  m_levels.fill(0);
+  m_previous.fill(0);
+  m_features={};
+  m_bassAverage=m_bassWait=m_transientWait=m_held=m_padHeld=0;
+  if (channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 384000)
+    return false;
+  FftTables();
+  m_channels = channels;
+  if (sampleRate == m_rate)
+    return true;
+  m_rate = sampleRate;
+  m_dt=static_cast<float>(Window)/sampleRate;
+  m_loudAttack=1-std::exp(-m_dt/.08f);
+  m_loudRelease=1-std::exp(-m_dt/.3f);
+  m_bassFollow=1-std::exp(-m_dt/.7f);
   const float high = std::min(16000.0f, sampleRate * .48f);
   for (size_t bar = 0; bar < Bars; ++bar)
   {
     const float lowHz = 60 * std::pow(high / 60, static_cast<float>(bar) / Bars);
     const float highHz = 60 * std::pow(high / 60, static_cast<float>(bar + 1) / Bars);
-    m_first[bar] = std::clamp<size_t>(lowHz * Window / sampleRate, 1, Window / 2 - 1);
-    m_last[bar] = std::clamp<size_t>(std::ceil(highHz * Window / sampleRate), m_first[bar] + 1, Window / 2);
+    m_first[bar] = static_cast<uint16_t>(std::clamp<size_t>(lowHz * Window / sampleRate, 1, Window / 2 - 1));
+    m_last[bar] = static_cast<uint16_t>(std::clamp<size_t>(std::ceil(highHz * Window / sampleRate), m_first[bar] + 1, Window / 2));
   }
   return true;
 }
 
-void Spectrum::Push(const float* samples, size_t count)
+bool Spectrum::Push(const float* samples, size_t count)
 {
   if (!samples || m_channels == 0)
-    return;
+    return false;
   const size_t block = Window * m_channels;
-  for (size_t n = 0; n < count; ++n)
+  bool analysed = false;
+  while (count)
   {
-    m_pcm[m_used++] = std::isfinite(samples[n]) ? std::clamp(samples[n], -1.0f, 1.0f) : 0;
+    const size_t take = std::min(count, block - m_used);
+    float* out = m_pcm.data() + m_used;
+    float squares = m_squares;
+    for (size_t n = 0; n < take; ++n)
+    {
+      const float sample = std::isfinite(samples[n]) ? std::clamp(samples[n], -1.0f, 1.0f) : 0.0f;
+      out[n] = sample;
+      squares += sample * sample;
+    }
+    m_squares = squares;
+    m_used += take;
+    samples += take;
+    count -= take;
     if (m_used == block)
     {
       Analyse();
       m_used = 0;
+      m_squares = 0;
+      analysed = true;
     }
   }
+  return analysed;
 }
 
 void Spectrum::Analyse()
 {
+  const Tables& t = FftTables();
+  const size_t channels = static_cast<size_t>(m_channels);
   std::array<float, Window / 2> power{};
-  // Combine channel power after the FFT to preserve opposite-phase stereo.
-  for (int channel = 0; channel < m_channels; ++channel)
+  float* re = m_re.data();
+  float* im = m_im.data();
+  // One complex FFT carries two channels: Z = L + iR. Channel power combines after the
+  // split, so opposite-phase stereo stays visible.
+  for (size_t channel = 0; channel < channels; channel += 2)
   {
-    float mean = 0;
+    const float* pcm = m_pcm.data() + channel;
+    const bool pair = channel + 1 < channels;
+    float meanL = 0, meanR = 0;
     for (size_t n = 0; n < Window; ++n)
-      mean += m_pcm[n * m_channels + channel];
-    mean /= Window;
-    for (size_t n = 0; n < Window; ++n)
-      m_fft[m_reverse[n]] = (m_pcm[n * m_channels + channel] - mean) * m_window[n];
-    for (size_t span = 2; span <= Window; span *= 2)
+      meanL += pcm[n * channels];
+    meanL /= Window;
+    if (pair)
     {
-      const size_t half = span / 2;
-      for (size_t base = 0; base < Window; base += span)
-        for (size_t n = 0; n < half; ++n)
-        {
-          const auto odd = m_fft[base + n + half] * m_roots[n * Window / span];
-          const auto even = m_fft[base + n];
-          m_fft[base + n] = even + odd;
-          m_fft[base + n + half] = even - odd;
-        }
+      for (size_t n = 0; n < Window; ++n)
+        meanR += pcm[n * channels + 1];
+      meanR /= Window;
+      for (size_t n = 0; n < Window; ++n)
+      {
+        re[t.reverse[n]] = (pcm[n * channels] - meanL) * t.window[n];
+        im[t.reverse[n]] = (pcm[n * channels + 1] - meanR) * t.window[n];
+      }
     }
-    for (size_t bin = 1; bin < power.size(); ++bin)
-      power[bin] = std::max(power[bin], std::norm(m_fft[bin]));
+    else
+    {
+      for (size_t n = 0; n < Window; ++n)
+      {
+        re[t.reverse[n]] = (pcm[n * channels] - meanL) * t.window[n];
+        im[t.reverse[n]] = 0;
+      }
+    }
+    Transform(re, im, t);
+    if (pair)
+    {
+      // L[k] = (Z[k] + conj(Z[N-k])) / 2 and R[k] = (Z[k] - conj(Z[N-k])) / 2i.
+      for (size_t bin = 1; bin < power.size(); ++bin)
+      {
+        const size_t mirror = Window - bin;
+        const float lr = re[bin] + re[mirror], li = im[bin] - im[mirror];
+        const float rr = re[bin] - re[mirror], ri = im[bin] + im[mirror];
+        power[bin] = std::max(power[bin], std::max(lr * lr + li * li, rr * rr + ri * ri) * .25f);
+      }
+    }
+    else
+    {
+      for (size_t bin = 1; bin < power.size(); ++bin)
+        power[bin] = std::max(power[bin], re[bin] * re[bin] + im[bin] * im[bin]);
+    }
   }
   constexpr float normalization = 16.0f / (Window * Window);
   for (size_t bar = 0; bar < Bars; ++bar)
@@ -101,11 +206,9 @@ void Spectrum::Analyse()
     if(n<35) { low=std::max(low,m_levels[n]); lowFlux+=delta/35; }
     else { highFlux=std::max(highFlux,delta); if(n<95) mid=std::max(mid,m_levels[n]); else high=std::max(high,m_levels[n]); }
   }
-  float squares=0;
-  for(size_t n=0;n<Window*static_cast<size_t>(m_channels);++n) squares+=m_pcm[n]*m_pcm[n];
-  const float rms=std::sqrt(squares/(Window*m_channels));
+  const float rms=std::sqrt(m_squares/(Window*channels));
   const float target=std::min(1.0f,rms/.18f);
-  m_features.loudness+=(target-m_features.loudness)*(1-std::exp(-m_dt/(target>m_features.loudness?.08f:.3f)));
+  m_features.loudness+=(target-m_features.loudness)*(target>m_features.loudness?m_loudAttack:m_loudRelease);
   m_bassWait=std::max(0.0f,m_bassWait-m_dt);
   m_transientWait=std::max(0.0f,m_transientWait-m_dt);
   if(low>.35f && low>m_bassAverage*1.25f+.06f && lowFlux>.045f && m_bassWait==0)
@@ -120,7 +223,7 @@ void Spectrum::Analyse()
     m_features.transientHit=std::clamp(highFlux*5,0.0f,1.0f);
     m_transientWait=.105f;
   }
-  m_bassAverage+=(low-m_bassAverage)*(1-std::exp(-m_dt/.7f));
+  m_bassAverage+=(low-m_bassAverage)*m_bassFollow;
   m_held=(std::max(high,mid*.85f)>.50f && flux<.012f && rms>.012f)?m_held+m_dt:0;
   m_padHeld=(std::max(low,mid)>.40f && flux<.01f && rms>.008f)?m_padHeld+m_dt:0;
   m_features.bass=low; m_features.mid=mid; m_features.high=high;

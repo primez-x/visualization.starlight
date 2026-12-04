@@ -7,6 +7,47 @@ namespace
 {
 constexpr float Pi=3.14159265359f, Tau=2*Pi;
 float Smooth(float a,float b,float value) { const float x=std::clamp((value-a)/(b-a),0.0f,1.0f); return x*x*(3-2*x); }
+// x - floor(x) equals fmod(x, 1) for x >= 0 and also wraps negative values into [0, 1).
+float Wrap(float x) { return x-std::floor(x); }
+uint16_t Unorm(float x) { return static_cast<uint16_t>(std::clamp(x,0.0f,1.0f)*65535+.5f); }
+constexpr double SinTaylor(double x)
+{
+  double term=x, sum=x;
+  for(int k=1;k<16;++k) { term*=-x*x/((2*k)*(2*k+1)); sum+=term; }
+  return sum;
+}
+// sin(pi * n / 32). Strips with 17 cross-sections read every second entry.
+constexpr std::array<float,33> MakeSinPi()
+{
+  std::array<float,33> table{};
+  for(size_t n=1;n<32;++n) table[n]=static_cast<float>(SinTaylor(3.141592653589793*n/32));
+  return table;
+}
+constexpr std::array<float,33> SinPi=MakeSinPi();
+// Ribbon quads stop at |cross| = 0.90 and sprite quads at |local| = 0.83: the shaders
+// reach zero alpha there, so the trimmed fragments never changed a pixel.
+constexpr float RibbonReach=.90f, SpriteReach=.83f;
+// Per-event arch terms shared by every strand and spark of one loop.
+struct Arch
+{
+  struct Sample { float s, arch, bend, lift; };
+  float angle, exponent, tilt, asym, detach, phase;
+  explicit Arch(const Event& e)
+    : angle(e.angle), exponent(.78f+e.seed*.45f), tilt(e.tilt+.018f*std::sin(e.motion*.7f+e.seed*19)),
+      asym(.22f*std::sin(e.seed*17)), detach(e.kind==EventKind::Eruption?std::max(0.0f,e.age-e.release-.36f)*24:0),
+      phase(e.motion+e.seed*11) {}
+  Sample At(float s,float sine) const
+  {
+    const float arch=std::pow(std::max(0.0f,sine),exponent);
+    return {s,arch,(tilt+.009f*std::sin(s*17+phase))*arch,detach>0?detach*std::sqrt(std::sqrt(arch)):0};
+  }
+  Point Place(const Sample& k,float turn,float height,float spread,float offset) const
+  {
+    const float a=angle+turn+(k.s-.5f)*spread+k.bend;
+    const float r=186+offset+height*k.arch*(1+asym*(2*k.s-1))+k.lift;
+    return {std::cos(a)*r,std::sin(a)*r};
+  }
+};
 }
 void MakeNoise(std::array<uint8_t,64*64*4>& pixels)
 {
@@ -19,11 +60,34 @@ void MakeNoise(std::array<uint8_t,64*64*4>& pixels)
     for(int y=0;y<64;++y) for(int x=0;x<64;++x)
     {
       const float u=float(x)*size/64,v=float(y)*size/64;
-      const int ix=int(u),iy=int(v); const float fx=Smooth(0,1,u-ix),fy=Smooth(0,1,v-iy);
-      const float a=grid[iy*size+ix],b=grid[iy*size+(ix+1)%size],c=grid[((iy+1)%size)*size+ix],d=grid[((iy+1)%size)*size+(ix+1)%size];
+      const int ix=int(u),iy=int(v),jx=ix+1==size?0:ix+1,jy=iy+1==size?0:iy+1;
+      const float fx=Smooth(0,1,u-ix),fy=Smooth(0,1,v-iy);
+      const float a=grid[iy*size+ix],b=grid[iy*size+jx],c=grid[jy*size+ix],d=grid[jy*size+jx];
       pixels[(y*64+x)*4+channel]=static_cast<uint8_t>((a*(1-fx)+b*fx)*(1-fy)+(c*(1-fx)+d*fx)*fy);
     }
   }
+}
+std::vector<uint8_t> MakeTurbulence(const std::array<uint8_t,64*64*4>& noise)
+{
+  // Bilinear GL_REPEAT sample of the 64x64 noise texture, matching the former per-fragment corona lookups.
+  auto sample=[&](size_t channel,float u,float v)
+  {
+    const float x=u*64-.5f,y=v*64-.5f,x0=std::floor(x),y0=std::floor(y),fx=x-x0,fy=y-y0;
+    const int ix=int(x0)&63,iy=int(y0)&63,jx=(ix+1)&63,jy=(iy+1)&63;
+    auto at=[&](int px,int py) { return float(noise[(py*64+px)*4+channel]); };
+    return ((at(ix,iy)*(1-fx)+at(jx,iy)*fx)*(1-fy)+(at(ix,jy)*(1-fx)+at(jx,jy)*fx)*fy)/255;
+  };
+  std::vector<uint8_t> pixels(TurbulenceSize*TurbulenceSize*2);
+  for(size_t y=0;y<TurbulenceSize;++y) for(size_t x=0;x<TurbulenceSize;++x)
+  {
+    const float u=(x+.5f)/TurbulenceSize,v=(y+.5f)/TurbulenceSize;
+    for(size_t channel=0;channel<2;++channel)
+    {
+      const float value=sample(channel,u,v)*.57f+sample(channel,u*2+.23f,v*2+.47f)*.29f+sample(channel,u*4+.61f,v*4+.13f)*.14f;
+      pixels[(y*TurbulenceSize+x)*2+channel]=static_cast<uint8_t>(std::clamp(value,0.0f,1.0f)*255+.5f);
+    }
+  }
+  return pixels;
 }
 namespace
 {
@@ -221,43 +285,36 @@ void Solar::Update(float dt,const AudioFeatures& audio,const std::array<float,Sp
   }
   Geometry(audio,settings);
 }
-Solar::Point Solar::LoopPoint(const Event& e,float s,float height,float spread,float offset) const
-{
-  const float arch=std::pow(std::max(0.0f,std::sin(Pi*s)),.78f+e.seed*.45f);
-  float angle=e.angle+(s-.5f)*spread+(e.tilt+.018f*std::sin(e.motion*.7f+e.seed*19))*arch;
-  angle+=.009f*std::sin(s*17+e.motion+e.seed*11)*arch;
-  const float detach=e.kind==EventKind::Eruption?std::max(0.0f,e.age-e.release-.36f)*24:0;
-  const float radius=186+offset+height*arch*(1+.22f*std::sin(e.seed*17)*(2*s-1))+detach*std::pow(arch,.25f);
-  return {std::cos(angle)*radius,std::sin(angle)*radius};
-}
 void Solar::Strip(const std::array<Point,33>& points,size_t count,float width,float alpha,float heat,float clock,float seed,float speed,bool taper)
 {
-  if(m_nr+(count-1)*6>m_ribbons.size()) return;
-  std::array<std::array<RibbonVertex,2>,33> rows{};
-  const float flicker=std::fmod(clock*15+seed*19,Tau);
+  const size_t blocks=(count-1)/BlockSegments;
+  if(alpha<.001f || m_nr+blocks*BlockVertices>m_ribbons.size()) return;
+  // Wrap noise flows and the flicker phase on the CPU; GLES mediump keeps only small values exact.
+  const uint16_t a=Unorm(alpha),seedU=Unorm(Wrap(seed)),flicker=Unorm(Wrap((clock*15+seed*19)/Tau));
+  const uint16_t flow1=Unorm(Wrap(seed-clock*speed)),flow2=Unorm(Wrap(seed-clock*speed*.64f));
+  const size_t stride=32/(count-1);
   for(size_t n=0;n<count;++n)
   {
-    const auto a=points[n?n-1:0],b=points[std::min(n+1,count-1)];
-    const float dx=b.x-a.x,dy=b.y-a.y, norm=std::max(.001f,std::hypot(dx,dy));
-    const float s=float(n)/(count-1), arch=std::sin(Pi*s);
-    const float w=width*(taper?1-.52f*arch:1);
-    for(size_t side=0;side<2;++side)
-    {
-      const float sign=side?1.f:-1.f;
-      rows[n][side]={points[n].x-dy/norm*w*sign,points[n].y+dx/norm*w*sign,s,sign,alpha,heat+(taper?.32f*(1-arch):0),speed,flicker,clock,seed};
-    }
+    const auto p=points[n],before=points[n?n-1:0],after=points[std::min(n+1,count-1)];
+    const float dx=after.x-before.x,dy=after.y-before.y,norm=std::max(.001f,std::sqrt(dx*dx+dy*dy));
+    const float s=float(n)/(count-1),arch=SinPi[n*stride];
+    const float w=width*(taper?1-.52f*arch:1)*RibbonReach/norm;
+    const uint16_t sU=Unorm(s),heatU=Unorm(heat+(taper?.32f*(1-arch):0));
+    const RibbonVertex left{p.x+dy*w,p.y-dx*w,sU,0,a,heatU,flow1,flow2,seedU,flicker};
+    const RibbonVertex right{p.x-dy*w,p.y+dx*w,sU,65535,a,heatU,flow1,flow2,seedU,flicker};
+    m_ribbons[m_nr++]=left; m_ribbons[m_nr++]=right;
+    // A block boundary inside the strip ends one block and starts the next.
+    if(n%BlockSegments==0 && n>0 && n+1<count) { m_ribbons[m_nr++]=left; m_ribbons[m_nr++]=right; }
   }
-  for(size_t n=0;n+1<count;++n)
-    for(size_t k: {0,1,2,2,1,3}) m_ribbons[m_nr++]=rows[n+k/2][k%2];
 }
-void Solar::Sprite(Point p,float rx,float ry,float alpha,float heat,float angle)
+void Solar::Sprite(Point p,float rx,float ry,float alpha,float heat,float c,float s)
 {
-  if(alpha<.001f || m_ns+6>m_sprites.size()) return;
-  const float c=std::cos(angle),s=std::sin(angle);
-  for(size_t k:{0,1,2,2,1,3})
+  if(alpha<.001f || m_ns+4>m_sprites.size()) return;
+  const float ax=rx*SpriteReach,ay=ry*SpriteReach;
+  for(size_t k=0;k<4;++k)
   {
     const float x=k%2?1.f:-1.f,y=k/2?1.f:-1.f;
-    m_sprites[m_ns++]={p.x+x*rx*c-y*ry*s,p.y+x*rx*s+y*ry*c,x,y,alpha,heat};
+    m_sprites[m_ns++]={p.x+x*ax*c-y*ay*s,p.y+x*ax*s+y*ay*c,x*SpriteReach,y*SpriteReach,alpha,heat};
   }
 }
 void Solar::Geometry(const AudioFeatures& audio,const Settings& settings)
@@ -268,44 +325,53 @@ void Solar::Geometry(const AudioFeatures& audio,const Settings& settings)
     if(e.life<=0) continue;
     const float life=Smooth(0,.3f,e.age)*(1-Smooth(e.life*.64f,e.life,e.age));
     const float alpha=life*e.strength*(.7f+.3f*audio.loudness), height=e.height*(.86f+.19f*audio.bass)*(settings.lively?1.1f:.88f);
+    const float ce=std::cos(e.angle),se=std::sin(e.angle);
     std::array<Point,33> points{};
     if(e.kind==EventKind::Loop || e.kind==EventKind::Eruption || e.kind==EventKind::Prominence)
     {
       const bool quiet=e.kind==EventKind::Prominence;
       const float after=e.kind==EventKind::Eruption?std::max(0.0f,e.age-e.release):0;
       const float fade=e.kind==EventKind::Eruption?1-Smooth(.1f,1.8f,after):1;
-      for(int j=0;j<(quiet?5:4);++j)
+      // Strands and sparkles stay below alpha*fade; faded loops emit nothing visible.
+      if(alpha*fade>=.001f)
       {
-        Event local=e;
-        if(quiet) local.angle+=(j-2)*e.spread*.18f;
-        for(size_t n=0;n<33;++n) points[n]=LoopPoint(local,float(n)/32,height*Smooth(0,.55f,e.age)*(quiet?.75f:1-j*.047f)*(1+after*.5f),e.spread*(quiet?.30f:1-j*.045f),j*1.4f);
-        Strip(points,33,quiet?9:20+j*1.1f,alpha*fade*(quiet?.7f:.75f-j*.08f),quiet?.33f:.47f,e.motion,e.seed+j*.11f,quiet?.07f:.19f,!quiet);
-      }
-      if(!quiet)
-      {
-        for(int j=0;j<12;++j)
+        const Arch arch(e);
+        std::array<Arch::Sample,33> samples;
+        for(size_t n=0;n<33;++n) samples[n]=arch.At(float(n)/32,SinPi[n]);
+        const float rise=height*Smooth(0,.55f,e.age)*(1+after*.5f);
+        for(int j=0;j<(quiet?5:4);++j)
         {
-          const float elapsed=e.age-j*.219f-e.seed*.73f;
-          if(elapsed<0) continue;
-          const float phase=std::fmod(elapsed/(.8f+(j%3)*.24f),1.0f);
-          const float s=.5f+(j%2?-1:1)*.49f*std::pow(phase,1.7f);
-          const auto p=LoopPoint(e,s,height*(1+after*.5f),e.spread);
-          Sprite(p,6.3f,3.1f,alpha*fade*Smooth(0,.12f,phase)*(1-Smooth(.85f,1,phase)),.78f,e.angle+Pi/2);
+          const float turn=quiet?(j-2)*e.spread*.18f:0,h=rise*(quiet?.75f:1-j*.047f),spread=e.spread*(quiet?.30f:1-j*.045f);
+          for(size_t n=0;n<33;++n) points[n]=arch.Place(samples[n],turn,h,spread,j*1.4f);
+          Strip(points,33,quiet?9:20+j*1.1f,alpha*fade*(quiet?.7f:.75f-j*.08f),quiet?.33f:.47f,e.motion,e.seed+j*.11f,quiet?.07f:.19f,!quiet);
+        }
+        if(!quiet)
+        {
+          for(int j=0;j<12;++j)
+          {
+            const float elapsed=e.age-j*.219f-e.seed*.73f;
+            if(elapsed<0) continue;
+            const float phase=Wrap(elapsed/(.8f+(j%3)*.24f));
+            const float s=.5f+(j%2?-1:1)*.49f*std::pow(phase,1.7f);
+            const auto p=arch.Place(arch.At(s,std::sin(Pi*s)),0,height*(1+after*.5f),e.spread,0);
+            Sprite(p,6.3f,3.1f,alpha*fade*Smooth(0,.12f,phase)*(1-Smooth(.85f,1,phase)),.78f,-se,ce);
+          }
         }
       }
-      if(after>0)
+      const float cloud=after>0?alpha*Smooth(0,.25f,after)*(1-Smooth(1.1f,2.5f,after)):0;
+      if(cloud>=.001f)
       {
-        const float cloud=alpha*Smooth(0,.25f,after)*(1-Smooth(1.1f,2.5f,after));
         for(int j=0;j<14;++j)
         {
-          const float seed=std::fmod(e.seed+j*.618034f,1.0f),angle=e.angle+e.tilt+(seed-.5f)*.59f;
-          const float r=186+(42+seed*27)*after-5*after*after;
-          Point p{std::cos(angle)*r,std::sin(angle)*r};
-          Sprite(p,15+after*(8+seed*5),9+after*10,cloud*.22f,-1,angle);
-          Sprite(p,4,3,cloud*.5f,.25f,angle);
+          const float seed=Wrap(e.seed+j*.618034f),angle=e.angle+e.tilt+(seed-.5f)*.59f;
+          const float c=std::cos(angle),s=std::sin(angle),r=186+(42+seed*27)*after-5*after*after;
+          const Point p{c*r,s*r};
+          Sprite(p,15+after*(8+seed*5),9+after*10,cloud*.22f,-1,c,s);
+          Sprite(p,4,3,cloud*.5f,.25f,c,s);
           if(j<4)
           {
-            for(size_t n=0;n<17;++n) { const float s=float(n)/16; points[n]={p.x-std::sin(angle)*(s-.5f)*(25+after*29)+std::cos(angle)*std::sin(s*Pi)*(9+after*13),p.y+std::cos(angle)*(s-.5f)*(25+after*29)+std::sin(angle)*std::sin(s*Pi)*(9+after*13)}; }
+            const float along=25+after*29,bow=9+after*13;
+            for(size_t n=0;n<17;++n) { const float t=float(n)/16-.5f,lift=SinPi[2*n]*bow; points[n]={p.x-s*t*along+c*lift,p.y+c*t*along+s*lift}; }
             Strip(points,17,3+after*2,cloud*.42f,.34f,after,e.seed+j*.15f,.16f);
           }
         }
@@ -316,7 +382,8 @@ void Solar::Geometry(const AudioFeatures& audio,const Settings& settings)
       for(int j=0;j<3;++j)
       {
         const float angle=e.angle+(j-1)*.032f,phase=e.age/e.life,reach=4*height*(.64f+j*.17f)*phase*(1-phase);
-        for(size_t n=0;n<17;++n) { const float s=float(n)/16,r=185+s*reach,side=e.tilt*reach*std::pow(s,1.5f)+std::sin(s*11+e.age*8)*1.5f*s; points[n]={std::cos(angle)*r-std::sin(angle)*side,std::sin(angle)*r+std::cos(angle)*side}; }
+        const float c=std::cos(angle),s=std::sin(angle);
+        for(size_t n=0;n<17;++n) { const float t=float(n)/16,r=185+t*reach,side=e.tilt*reach*t*std::sqrt(t)+std::sin(t*11+e.age*8)*1.5f*t; points[n]={c*r-s*side,s*r+c*side}; }
         Strip(points,17,5-j*.5f,alpha,.68f,e.motion,e.seed+j*.1f,.55f,true);
         Sprite(points[15],3.8f,3.8f,alpha*.78f,.7f);
       }
@@ -328,7 +395,7 @@ void Solar::Geometry(const AudioFeatures& audio,const Settings& settings)
       const int sparks=transient?7:(settings.lively?18:12)+int((settings.lively?48:36)*e.strength);
       for(int j=0;j<sparks;++j)
       {
-        const float seed=std::fmod(e.seed+j*.618034f,1.0f),span=1.05f+seed*.7f;
+        const float seed=Wrap(e.seed+j*.618034f),span=1.05f+seed*.7f;
         if(e.age>=span) continue;
         const float angle=e.angle+(seed-.5f)*.8f+e.tilt*e.age,r=190+(44+seed*50)*e.age;
         const float a=Smooth(0,.035f,e.age)*std::pow(1-e.age/span,1.2f)*e.strength;
@@ -337,8 +404,8 @@ void Solar::Geometry(const AudioFeatures& audio,const Settings& settings)
       if(!transient)
       {
         const float flash=std::exp(-e.age/.21f)*(1-std::exp(-e.age/.023f))*e.strength;
-        Sprite({std::cos(e.angle)*186,std::sin(e.angle)*186},11,27,flash*.68f,.85f,e.angle);
-        Sprite({std::cos(e.angle)*191,std::sin(e.angle)*191},22,46,flash*.26f,-1,e.angle);
+        Sprite({ce*186,se*186},11,27,flash*.68f,.85f,ce,se);
+        Sprite({ce*191,se*191},22,46,flash*.26f,-1,ce,se);
       }
     }
   }
