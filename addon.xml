@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="visualization.starlight" name="Starlight" version="1.2.0" provider-name="primez-x">
+<addon id="visualization.starlight" name="Starlight" version="1.2.1" provider-name="primez-x">
   <requires>
     <import addon="kodi.binary.global.main" version="2.0.2"/>
     <import addon="kodi.binary.instance.visualization" version="4.0.0"/>
@@ -11,7 +11,10 @@
     <platform>linux</platform>
     <license>GPL-2.0-or-later</license>
     <assets><icon>resources/icon.png</icon></assets>
-    <news>1.2.0
+    <news>1.2.1
+Draw the corona at the full 60 fps display rate instead of about 20 fps, and keep ribbon textures steady after 32 seconds of motion. Active flare glows no longer wait behind faded flares. The renderer uses less CPU and GPU time per frame and needs a 32-bit ARMv8 (Cortex-A53 or newer) CoreELEC box.
+
+1.2.0
 Follow all four active Starlight palette stops live without restarting Kodi, and add Silver monochrome and Single accent visualiser colour modes.
 
 1.1.1
