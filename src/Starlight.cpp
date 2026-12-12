@@ -1,5 +1,6 @@
-#include "Solar.h"
+#include "Music.h"
 #include "Shaders.h"
+#include "Solar.h"
 #include <kodi/addon-instance/Visualization.h>
 #include <GLES2/gl2.h>
 #include <algorithm>
@@ -9,8 +10,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <dlfcn.h>
 #include <fstream>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <sys/inotify.h>
@@ -181,7 +184,9 @@ public:
   }
   ~Starlight() override
   {
-    if(!m_attempted) return;
+    if(m_orbit) m_api->destroy(m_orbit);
+    if(m_library) dlclose(m_library);
+    if(!m_attempted || m_api) return;
     glDeleteBuffers(m_buffers.size(),m_buffers.data());
     glDeleteTextures(m_textures.size(),m_textures.data());
     for(const auto& p:m_programs) if(p.id) glDeleteProgram(p.id);
@@ -204,6 +209,7 @@ public:
   }
   void Stop() override
   {
+    // Kodi can issue Stop and Start together on a track change. Keep the camera and GPU state until destruction.
     m_started=false;
   }
   void AudioData(const float* data,size_t count) override
@@ -220,16 +226,22 @@ public:
   bool IsDirty() override { return m_started; }
   void Render() override
   {
-    if(m_attempted && !m_ready) return;
+    if(!m_started || Width()<=0 || Height()<=0 || (m_attempted && !m_ready)) return;
+    const bool wide=Width()>Height()*1.25f;
+    if(wide)
+    {
+      GLboolean opaque=GL_FALSE;
+      glGetBooleanv(GL_DEPTH_WRITEMASK,&opaque);
+      if(opaque) return;
+    }
     // One state scope covers lazy initialisation and the first frame.
     const GLScope scope;
     if(!m_attempted)
     {
       m_attempted=true;
-      Initialize();
+      if(wide) OpenEngine(); else Initialize();
       if(!m_ready) return;
     }
-    if(Width()<=0 || Height()<=0) return;
     const auto now=Clock::now();
     const float dt=std::clamp(std::chrono::duration<float>(now-m_frame).count(),0.0f,.1f);
     m_frame=now;
@@ -248,7 +260,6 @@ public:
       const auto bass=audio.bassSerial,transient=audio.transientSerial;
       audio={}; audio.bassSerial=bass; audio.transientSerial=transient;
     }
-    if(reset) m_solar.Reset(static_cast<uint32_t>(now.time_since_epoch().count()));
     m_settings.ReadPaletteFile(false);
     bool uniforms=false;
     if(m_settings.revision.load(std::memory_order_acquire)!=m_revision)
@@ -258,7 +269,22 @@ public:
       m_revision=m_settings.revision.load(std::memory_order_relaxed);
       uniforms=true;
     }
-    m_solar.Update(dt,audio,levels,m_config);
+    if(m_api)
+    {
+      if(!m_orbit)
+        m_orbit=m_api->create(m_data.c_str(),m_cache.c_str(),static_cast<uint32_t>(now.time_since_epoch().count()));
+      const StarlightAudio input{audio.bass,audio.high,audio.loudness,audio.bassHit,audio.transientHit,
+                                 audio.bassSerial,audio.transientSerial,m_config.lively?1.35f:1.f};
+      const char* error=m_orbit?m_api->draw(m_orbit,&input,m_palette.data(),dt,reset):"cannot create the music orbit";
+      if(error)
+      {
+        kodi::Log(ADDON_LOG_ERROR,"Starlight orbit: %s",error);
+        m_ready=false;
+      }
+      return;
+    }
+    if(reset) m_solar->Reset(static_cast<uint32_t>(now.time_since_epoch().count()));
+    m_solar->Update(dt,audio,levels,m_config);
     const float size=std::min(Width(),Height()),sx=size/Width(),sy=size/Height();
     if(sx!=m_scale[0] || sy!=m_scale[1]) { m_scale={sx,sy}; uniforms=true; }
     if(uniforms)
@@ -269,7 +295,7 @@ public:
     glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
     std::array<uint8_t,256> spectrum;
-    const auto& display=m_solar.Display();
+    const auto& display=m_solar->Display();
     for(unsigned n=0;n<spectrum.size();++n)
     {
       // Texel centre (n + 0.5) * 160 / 256 in exact 1/512 steps.
@@ -280,7 +306,7 @@ public:
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,m_textures[SpectrumTexture]);
     glTexSubImage2D(GL_TEXTURE_2D,0,0,0,256,1,GL_LUMINANCE,GL_UNSIGNED_BYTE,spectrum.data());
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D,m_textures[TurbulenceTexture]);
-    const float t=m_solar.Time();
+    const float t=m_solar->Time();
     const auto& corona=m_programs[0];
     glUseProgram(corona.id);
     const float rotation=t*.017f+.011f*std::sin(t*.37f)+.008f*std::sin(t*.11f);
@@ -288,7 +314,7 @@ public:
     glUniform2f(corona.flow,-rotation-std::floor(-rotation),-flow-std::floor(-flow));
     glUniform2f(corona.weather,1+.22f*std::sin(t*.28f)+.11f*std::sin(t*.71f),.66f+.34f*audio.loudness);
     std::array<GLfloat,16> spots{}; size_t spot=0;
-    for(const auto& event:m_solar.Events())
+    for(const auto& event:m_solar->Events())
       if(spot<4 && event.life>0 && (event.kind==starlight::EventKind::Flare || event.kind==starlight::EventKind::Eruption))
       {
         // Dormant flares leave the slots to active ones.
@@ -300,7 +326,7 @@ public:
     glBindBuffer(GL_ARRAY_BUFFER,m_buffers[CoronaBuffer]);
     Layout({{2,GL_FLOAT,GL_FALSE,0},{1,GL_FLOAT,GL_FALSE,2*sizeof(float)}},3*sizeof(float));
     glDrawArrays(GL_TRIANGLE_STRIP,0,CoronaVertices);
-    const size_t ribbons=m_solar.RibbonCount(),sprites=m_solar.SpriteCount();
+    const size_t ribbons=m_solar->RibbonCount(),sprites=m_solar->SpriteCount();
     if(!ribbons && !sprites) return;
     // A three-slot ring keeps each upload away from buffers that earlier frames still read.
     m_slot=(m_slot+1)%Ring;
@@ -310,25 +336,41 @@ public:
       using starlight::RibbonVertex;
       glUseProgram(m_programs[1].id);
       glBindBuffer(GL_ARRAY_BUFFER,m_buffers[RibbonRing+m_slot]);
-      glBufferSubData(GL_ARRAY_BUFFER,0,ribbons*sizeof(RibbonVertex),m_solar.Ribbons().data());
+      glBufferSubData(GL_ARRAY_BUFFER,0,ribbons*sizeof(RibbonVertex),m_solar->Ribbons().data());
       Layout({{2,GL_FLOAT,GL_FALSE,0},{4,GL_UNSIGNED_SHORT,GL_TRUE,offsetof(RibbonVertex,s)},
               {4,GL_UNSIGNED_SHORT,GL_TRUE,offsetof(RibbonVertex,flow1)}},sizeof(RibbonVertex));
       glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[RibbonIndices]);
-      glDrawElements(GL_TRIANGLES,m_solar.RibbonIndexCount(),GL_UNSIGNED_SHORT,nullptr);
+      glDrawElements(GL_TRIANGLES,m_solar->RibbonIndexCount(),GL_UNSIGNED_SHORT,nullptr);
     }
     if(sprites)
     {
       using starlight::SpriteVertex;
       glUseProgram(m_programs[2].id);
       glBindBuffer(GL_ARRAY_BUFFER,m_buffers[SpriteRing+m_slot]);
-      glBufferSubData(GL_ARRAY_BUFFER,0,sprites*sizeof(SpriteVertex),m_solar.Sprites().data());
+      glBufferSubData(GL_ARRAY_BUFFER,0,sprites*sizeof(SpriteVertex),m_solar->Sprites().data());
       Layout({{2,GL_FLOAT,GL_FALSE,0},{2,GL_FLOAT,GL_FALSE,offsetof(SpriteVertex,u)},
               {2,GL_FLOAT,GL_FALSE,offsetof(SpriteVertex,alpha)}},sizeof(SpriteVertex));
       glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,m_buffers[SpriteIndices]);
-      glDrawElements(GL_TRIANGLES,m_solar.SpriteIndexCount(),GL_UNSIGNED_SHORT,nullptr);
+      glDrawElements(GL_TRIANGLES,m_solar->SpriteIndexCount(),GL_UNSIGNED_SHORT,nullptr);
     }
   }
 private:
+  void OpenEngine()
+  {
+    // Load the installed dependency once. Kodi and the music control share the same module and asset tree.
+    const std::string root=kodi::addon::GetAddonPath("../screensaver.starlight/");
+    m_library=dlopen((root+"screensaver.starlight.so").c_str(),RTLD_NOW|RTLD_LOCAL);
+    const auto entry=m_library?reinterpret_cast<decltype(&StarlightMusicV1)>(dlsym(m_library,"StarlightMusicV1")):nullptr;
+    if(!entry)
+    {
+      kodi::Log(ADDON_LOG_ERROR,"Starlight needs screensaver.starlight 4.0 or later: %s",dlerror());
+      return;
+    }
+    m_api=entry();
+    m_data=root+"resources/data/";
+    m_cache=kodi::addon::GetUserPath("shader-cache/");
+    m_ready=true;
+  }
   struct Attribute { GLint size; GLenum type; GLboolean normalized; size_t offset; };
   static void Layout(std::initializer_list<Attribute> attributes,GLsizei stride)
   {
@@ -398,6 +440,7 @@ private:
   {
     using starlight::Solar;
     if(!Programs()) return;
+    m_solar=std::make_unique<Solar>();
     // Annulus strip from radius 180 to 317.5: the 128-gon edges stay outside radius 317, where alpha ends.
     std::array<float,CoronaVertices*3> ring{};
     for(size_t n=0,v=0;n<=128;++n)
@@ -412,8 +455,8 @@ private:
     glBindBuffer(GL_ARRAY_BUFFER,m_buffers[CoronaBuffer]); glBufferData(GL_ARRAY_BUFFER,sizeof(ring),ring.data(),GL_STATIC_DRAW);
     for(size_t slot=0;slot<Ring;++slot)
     {
-      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[RibbonRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Ribbons()),nullptr,GL_DYNAMIC_DRAW);
-      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[SpriteRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar.Sprites()),nullptr,GL_DYNAMIC_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[RibbonRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar->Ribbons()),nullptr,GL_DYNAMIC_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER,m_buffers[SpriteRing+slot]); glBufferData(GL_ARRAY_BUFFER,sizeof(m_solar->Sprites()),nullptr,GL_DYNAMIC_DRAW);
     }
     // Quad q of a group starts at cross-section pair q: ribbon blocks hold 16 quads, sprites 1.
     auto quads=[](size_t count,size_t perGroup,size_t groupVertices)
@@ -457,13 +500,17 @@ private:
   struct Shader { GLuint id=0; GLint scale=-1,palette=-1,flow=-1,weather=-1,hotspots=-1; };
   using Clock=std::chrono::steady_clock;
   SettingsState& m_settings;
+  void* m_library=nullptr;
+  void* m_orbit=nullptr;
+  const StarlightMusic* m_api=nullptr;
+  std::string m_data,m_cache;
   // Lock order: m_audioMutex, then m_mutex. Render() takes m_mutex only.
   std::mutex m_audioMutex;
   std::mutex m_mutex;
   starlight::Spectrum m_spectrum;
   std::array<float,starlight::Spectrum::Bars> m_levels{};
   starlight::AudioFeatures m_features{};
-  starlight::Solar m_solar;
+  std::unique_ptr<starlight::Solar> m_solar;
   starlight::Settings m_config;
   std::array<GLfloat,16> m_palette{};
   unsigned m_revision=0;
