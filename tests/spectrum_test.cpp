@@ -86,6 +86,35 @@ int main()
     spectrum.Push(tone.data(), tone.size());
     Check(Peak(spectrum) > .4f, "sample rate determines frequency bins");
   }
+  // A kick on a continuous bass note must survive log compression and chunk boundaries.
+  // A sustained note and isolated treble must never create extra kicks.
+  for (int rate : {44100, 48000})
+  {
+    Check(spectrum.Reset(2, rate), "reset for rhythmic bass");
+    std::vector<float> pcm(2 * (rate / 100));
+    unsigned before = 0;
+    for (int k = 0; k < 450; ++k)
+    {
+      if (k % 25 == 0 && k >= 50) before = spectrum.Features().bassSerial;
+      for (size_t n = 0; n < pcm.size() / 2; ++n)
+      {
+        const double t = .01 * k + double(n) / rate;
+        const double age = std::fmod(t, .25);
+        const double bass = .08 * std::sin(6.283185307 * 86 * t);
+        const double kick = k < 50 ? 0 : .44 * std::sin(6.283185307 * (58 * age + 1.1 * (1 - std::exp(-53 * age)))) * std::exp(-17 * age);
+        pcm[2*n] = pcm[2*n+1] = static_cast<float>(bass + kick);
+      }
+      spectrum.Push(pcm.data(), pcm.size());
+      if (k == 49) Check(spectrum.Features().bassSerial == 1, "held bass duplicates the attack");
+      if (k >= 50 && k % 25 == 4)
+        Check(spectrum.Features().bassSerial == before + 1, "lost a kick over sustained bass");
+    }
+    Check(spectrum.Features().bassSerial == 17, "extra drum triggers between kicks");
+    spectrum.Reset(2, rate);
+    const auto treble = Tone(6000, .35f, 0, rate);
+    for (int k = 0; k < 12; ++k) spectrum.Push(treble.data(), treble.size());
+    Check(spectrum.Features().bassSerial == 0, "treble became a bass beat");
+  }
   Check(spectrum.Reset(1, 48000), "accept mono PCM");
   spectrum.Push(low.data(), 1);
   Check(Peak(spectrum) == 0, "partial windows never read beyond available samples");

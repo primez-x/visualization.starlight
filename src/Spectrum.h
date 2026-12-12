@@ -26,7 +26,7 @@ private:
   void Analyse();
   AudioFeatures m_features{};
   std::array<float, Bars> m_previous{};
-  float m_dt=0, m_bassAverage=0, m_bassWait=0, m_transientWait=0, m_held=0, m_padHeld=0;
+  float m_dt=0, m_bassAverage=0, m_lastBass=0, m_bassWait=0, m_transientWait=0, m_held=0, m_padHeld=0;
   float m_loudAttack=0, m_loudRelease=0, m_bassFollow=0, m_squares=0;
   int m_channels = 0, m_rate = 0;
   size_t m_used = 0;

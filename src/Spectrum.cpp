@@ -80,7 +80,7 @@ bool Spectrum::Reset(int channels, int sampleRate)
   m_levels.fill(0);
   m_previous.fill(0);
   m_features={};
-  m_bassAverage=m_bassWait=m_transientWait=m_held=m_padHeld=0;
+  m_lastBass=m_bassAverage=m_bassWait=m_transientWait=m_held=m_padHeld=0;
   if (channels < 1 || channels > 8 || sampleRate < 8000 || sampleRate > 384000)
     return false;
   FftTables();
@@ -91,7 +91,7 @@ bool Spectrum::Reset(int channels, int sampleRate)
   m_dt=static_cast<float>(Window)/sampleRate;
   m_loudAttack=1-std::exp(-m_dt/.08f);
   m_loudRelease=1-std::exp(-m_dt/.3f);
-  m_bassFollow=1-std::exp(-m_dt/.7f);
+  m_bassFollow=1-std::exp(-m_dt/.095f);
   const float high = std::min(16000.0f, sampleRate * .48f);
   for (size_t bar = 0; bar < Bars; ++bar)
   {
@@ -198,12 +198,12 @@ void Spectrum::Analyse()
     const float decibels = 10 * std::log10(std::max(peak * normalization, 1e-10f));
     m_levels[bar] = std::clamp((decibels + 65) / 60, 0.0f, 1.0f);
   }
-  float low=0, mid=0, high=0, lowFlux=0, highFlux=0, flux=0;
+  float low=0, mid=0, high=0, highFlux=0, flux=0;
   for (size_t n=0;n<Bars;++n)
   {
     const float delta=std::max(0.0f,m_levels[n]-m_previous[n]);
     flux+=delta/Bars;
-    if(n<35) { low=std::max(low,m_levels[n]); lowFlux+=delta/35; }
+    if(n<35) low=std::max(low,m_levels[n]);
     else { highFlux=std::max(highFlux,delta); if(n<95) mid=std::max(mid,m_levels[n]); else high=std::max(high,m_levels[n]); }
   }
   const float rms=std::sqrt(m_squares/(Window*channels));
@@ -211,19 +211,28 @@ void Spectrum::Analyse()
   m_features.loudness+=(target-m_features.loudness)*(target>m_features.loudness?m_loudAttack:m_loudRelease);
   m_bassWait=std::max(0.0f,m_bassWait-m_dt);
   m_transientWait=std::max(0.0f,m_transientWait-m_dt);
-  if(low>.35f && low>m_bassAverage*1.25f+.06f && lowFlux>.045f && m_bassWait==0)
+  // Measure the kick before the logarithmic display curve compresses a sustained bass line.
+  // Count each FFT bin once. Several low display bars share the same frequency bin.
+  float bassPower=0;
+  const size_t lastBin=std::max<size_t>(1, (160*Window+m_rate/2)/m_rate);
+  for(size_t bin=1;bin<=lastBin;++bin) bassPower+=power[bin];
+  const float bass=std::sqrt(bassPower*normalization);
+  const float rise=bass-m_lastBass;
+  if(bass>1.28f*m_bassAverage+.012f && rise>.12f*m_bassAverage+.005f && m_bassWait==0)
   {
     ++m_features.bassSerial;
-    m_features.bassHit=std::clamp((low-m_bassAverage)*1.3f,0.0f,1.0f);
-    m_bassWait=.16f;
+    m_features.bassHit=std::min(1.f,.24f+.74f*(bass-m_bassAverage)/(.1f+m_bassAverage));
+    m_bassWait=.14f;
   }
   if(highFlux>.16f && std::max(mid,high)>.35f && m_transientWait==0)
   {
     ++m_features.transientSerial;
-    m_features.transientHit=std::clamp(highFlux*5,0.0f,1.0f);
+    // Store attack strength with the serial even when the next callback already holds silence.
+    m_features.transientHit=std::min(1.f,highFlux*2.7f)*std::max(high,mid*.45f);
     m_transientWait=.105f;
   }
-  m_bassAverage+=(low-m_bassAverage)*m_bassFollow;
+  m_lastBass=bass;
+  m_bassAverage+=(bass-m_bassAverage)*m_bassFollow;
   m_held=(std::max(high,mid*.85f)>.50f && flux<.012f && rms>.012f)?m_held+m_dt:0;
   m_padHeld=(std::max(low,mid)>.40f && flux<.01f && rms>.008f)?m_padHeld+m_dt:0;
   m_features.bass=low; m_features.mid=mid; m_features.high=high;

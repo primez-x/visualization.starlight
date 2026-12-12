@@ -363,7 +363,7 @@ private:
     const auto entry=m_library?reinterpret_cast<decltype(&StarlightMusicV1)>(dlsym(m_library,"StarlightMusicV1")):nullptr;
     if(!entry)
     {
-      kodi::Log(ADDON_LOG_ERROR,"Starlight needs screensaver.starlight 4.0 or later: %s",dlerror());
+      kodi::Log(ADDON_LOG_ERROR,"Starlight needs screensaver.starlight 4.1 or later: %s",dlerror());
       return;
     }
     m_api=entry();
