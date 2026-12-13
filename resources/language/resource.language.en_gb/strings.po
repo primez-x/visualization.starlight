@@ -21,7 +21,7 @@ msgid "Lively"
 msgstr ""
 
 msgctxt "#30004"
-msgid "Calm uses smaller solar events. Lively gives bass bursts and sustained arcs more reach. Music controls every event."
+msgid "Calm gives the disk and corona a gentle pulse. Lively makes hot spots, jets and solar bursts stronger."
 msgstr ""
 
 msgctxt "#30005"

@@ -1,17 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<addon id="visualization.starlight" name="Starlight" version="1.2.2" provider-name="primez-x">
+<addon id="visualization.starlight" name="Starlight" version="2.0.0" provider-name="primez-x">
   <requires>
     <import addon="kodi.binary.global.main" version="2.0.2"/>
     <import addon="kodi.binary.instance.visualization" version="4.0.0"/>
+    <import addon="screensaver.starlight" version="4.0.0"/>
   </requires>
   <extension point="xbmc.player.musicviz" library_linux="visualization.starlight.so"/>
   <extension point="xbmc.addon.metadata">
-    <summary lang="en_GB">Music-driven solar corona for Starlight</summary>
-    <description lang="en_GB">Music drives a full solar corona, plasma arcs, bass bursts and embers around the Starlight album cover. Theme colours follow the skin. The skin supplies the cover and the paused dotted ring.</description>
+    <summary lang="en_GB">Music around Sagittarius A* and across the Milky Way</summary>
+    <description lang="en_GB">Wide music windows orbit Sagittarius A*. Bass heats small patches of gas in the disk. High notes light the polar jets. Compact album windows keep the solar corona. Select Starlight for both music and the screensaver to bring the same response into the Milky Way journey. In Kodi, turn off “Disable screensaver when playing audio”. Requires Starlight screensaver 4.0 or later.</description>
     <platform>linux</platform>
     <license>GPL-2.0-or-later</license>
     <assets><icon>resources/icon.png</icon></assets>
-    <news>1.2.2
+    <news>2.0.0
+Wide controls now orbit Sagittarius A*. Square controls keep the solar corona around the cover. The Starlight screensaver shares the renderer and responds to music during the flight. Requires screensaver.starlight 4.0.0 or later.
+
+1.2.2
 New ray-traced Starlight icon: the gravitationally lensed event horizon.
 
 1.2.1
